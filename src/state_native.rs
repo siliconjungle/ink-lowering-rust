@@ -732,7 +732,12 @@ impl Emitter<'_> {
                         Some(found) => found,
                         None => self.expr(base, env, None)?,
                     };
-                    if n == "concat" {
+                    if n == "at_or" {
+                        let T::List(inner)=&t else{return Err("native at_or needs List".into());};
+                        let (index,_)=self.expr(&args[0],env,Some(&T::U32))?;
+                        let (fallback,_)=self.expr(&args[1],env,Some(inner))?;
+                        (format!("{{let values={s};let index={index};let fallback={fallback};values.get(index as usize).cloned().unwrap_or(fallback)}}"),*inner.clone())
+                    } else if n == "concat" {
                         let (right, _) = self.expr(&args[0], env, Some(&t))?;
                         (format!("{{let mut left={s};let mut right={right};left.append(&mut right);left}}"), t)
                     } else if n == "fold" {

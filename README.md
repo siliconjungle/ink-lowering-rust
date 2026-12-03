@@ -67,6 +67,12 @@ is owned. This does not change source helper parameter ownership or admit an
 algebraic replacement. An allocation-counting generated-code test exercises
 repeated reads, record fields, shared arguments and UTF-8 search boundaries.
 
+Stateful list `at_or` evaluates the receiver, index and fallback once in source
+order, including an eager fallback for an in-range index. Selection preserves
+structured values and raw floating-point bits. The distribution checks native
+and Rust-Wasm complete histories, effects, rollback and portable snapshots
+against its independent reference interpreter and JavaScript lowering.
+
 ## License
 
 Project code and documentation are [MIT licensed](LICENSE). Third-party dependencies,
