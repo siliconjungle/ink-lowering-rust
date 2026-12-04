@@ -26,3 +26,5 @@ mod identity_memo_tests;
 mod columns;
 
 mod typed_snapshot;
+
+mod relational_native;

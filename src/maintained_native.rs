@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 #[derive(Clone)]
-enum Value {
+pub(crate) enum Value {
     Word(String),
     Bool(String),
     Fields(usize, Vec<Value>),
@@ -25,7 +25,7 @@ enum Value {
     Opaque,
 }
 impl Value {
-    fn scalar(&self) -> LangResult<String> {
+    pub(crate) fn scalar(&self) -> LangResult<String> {
         match self {
             Self::Word(s) | Self::Bool(s) => Ok(s.clone()),
             _ => Err("native maintained definition result carrier".into()),
@@ -33,11 +33,11 @@ impl Value {
     }
 }
 
-struct Emit<'a> {
-    ds: &'a BTreeMap<String, Declaration>,
-    active: BTreeSet<String>,
-    next: usize,
-    work: usize,
+pub(crate) struct Emit<'a> {
+    pub(crate) ds: &'a BTreeMap<String, Declaration>,
+    pub(crate) active: BTreeSet<String>,
+    pub(crate) next: usize,
+    pub(crate) work: usize,
 }
 impl Emit<'_> {
     fn temp(&mut self, value: String, word: bool, out: &mut String) -> Value {
@@ -46,7 +46,7 @@ impl Emit<'_> {
         write!(out, "let {n}:{}={value};", if word { "u64" } else { "bool" }).unwrap();
         if word { Value::Word(n) } else { Value::Bool(n) }
     }
-    fn expr(&mut self, t: &Term, env: &BTreeMap<String, Value>, out: &mut String, depth: usize) -> LangResult<Value> {
+    pub(crate) fn expr(&mut self, t: &Term, env: &BTreeMap<String, Value>, out: &mut String, depth: usize) -> LangResult<Value> {
         self.work += 1;
         if self.work > 20_000 || depth > 128 {
             return Err("native maintained definition emission bound".into());
@@ -135,7 +135,7 @@ impl Emit<'_> {
 }
 
 /// A source value read through a borrowed place, as the projection encodes it.
-fn input(p: &Program, projection: &Projection, t: &Type, place: &str, depth: usize) -> LangResult<Value> {
+pub(crate) fn input(p: &Program, projection: &Projection, t: &Type, place: &str, depth: usize) -> LangResult<Value> {
     if depth > 64 {
         return Err("native maintained codec depth".into());
     }

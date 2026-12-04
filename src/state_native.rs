@@ -1076,7 +1076,7 @@ pub fn emit_selected_with_table_storage(selected:&ink_core::optimisation::Checke
 
 fn lower_selected(selected: &ink_core::optimisation::CheckedSelection, storage: TableStorage) -> LangResult<Emission> {
     let layout = crate::snapshot::selected_layout(selected)?;
-    emit_with_layout(selected.module(), &layout, storage, None, None)
+    emit_with_layout(selected.module(), &layout, storage, None, None, None)
 }
 
 fn floating(t: &Type, p: &Program, seen: &mut BTreeSet<String>) -> bool {
@@ -1116,7 +1116,7 @@ pub fn emit_checked_with_table_storage(module: &ink_core::core::CheckedModule, s
 
 fn lower_checked(module: &ink_core::core::CheckedModule, storage: TableStorage) -> LangResult<Emission> {
     let layout = crate::snapshot::layout(module.program())?;
-    emit_with_layout(module, &layout, storage, None, None)
+    emit_with_layout(module, &layout, storage, None, None, None)
 }
 
 pub fn emit_planned(plan: &ink_core::planning::CheckedPlan) -> LangResult<String> {
@@ -1129,14 +1129,15 @@ fn lower_planned(plan: &ink_core::planning::CheckedPlan) -> LangResult<Emission>
         return Err("target does not support selected state protocol".into());
     }
     // Maintained group folds are supported; dense prefixes are not.
-    plan.require_source_storage_capability(true,false)?;
+    plan.require_source_storage_capabilities_with_relations(true,false,false,true)?;
     let layout=crate::snapshot::layout(plan.original().program())?;
     let storage=match plan.physical().map(|p|p.plan().tables).unwrap_or_default() {
         ink_core::physical::Tables::Ordered=>TableStorage::Ordered,
         ink_core::physical::Tables::IndexedSlots=>TableStorage::IndexedSlots,
     };
     let views=plan.maintained().map(|v|crate::maintained_native::views(plan.module(),v)).transpose()?;
-    emit_with_layout(plan.module(),&layout,storage,plan.physical(),views.as_ref())
+    let relations=plan.relations().map(|r|crate::relational_native::lower(plan.module(),r)).transpose()?;
+    emit_with_layout(plan.module(),&layout,storage,plan.physical(),views.as_ref(),relations.as_ref())
 }
 const ABI_CONTRACT_FILE: &str = "ink-abi-contract.json";
 const WIRE_CONTRACT_FILE: &str = "ink-wire-contract.json";
@@ -1201,7 +1202,7 @@ impl Emission {
     }
 }
 
-fn emit_with_layout(module: &ink_core::core::CheckedModule, layout: &crate::snapshot_wire::Layout, storage: TableStorage, physical: Option<&ink_core::physical::CheckedPhysicalPlan>, maintained: Option<&crate::maintained_native::Views>) -> LangResult<Emission> {
+fn emit_with_layout(module: &ink_core::core::CheckedModule, layout: &crate::snapshot_wire::Layout, storage: TableStorage, physical: Option<&ink_core::physical::CheckedPhysicalPlan>, maintained: Option<&crate::maintained_native::Views>, relations:Option<&crate::relational_native::Code>) -> LangResult<Emission> {
     let p = module.program();
     let views: &[crate::maintained_native::View] = maintained.map(|v| v.0.as_slice()).unwrap_or(&[]);
     let _column_scope=crate::columns::scope(physical)?;
@@ -1374,7 +1375,9 @@ impl Wire for {id} {{
         writeln!(out, "Self::{}(ref v)=>({n:?},v.to_json()),", ident(n)).unwrap();
     }
     out.push_str("}}}\n");
+    if let Some(r)=relations{out.push_str(&r.declarations);}
     out.push_str("enum Undo {\n");
+    if let Some(r)=relations{out.push_str("RelationsInit,\n");for(i,p)in r.projections.iter().enumerate(){writeln!(out,"Relation{i}(u64,Option<(u64,{})>,[u64;{}]),",p.payload,r.joins.len()).unwrap();}}
     for s in &p.states {
         let Type::Table(k, v) = &s.ty else {
             unreachable!()
@@ -1405,6 +1408,7 @@ impl Wire for {id} {{
     out.push_str(
         "struct HostTransaction {version:u64,removed:Vec<Event>}\npub struct State {version:u64,staged:Vec<EventData>,outbox:Vec<Event>,undo:Vec<Undo>,host:Option<HostTransaction>,changes:Option<Vec<(bool,Option<Vec<Json>>)>>,\n",
     );
+    if relations.is_some(){out.push_str("relations:Option<RelationCache>,relation_action:bool,\n");}
     for s in &p.states {
         let row_type = ty(&s.ty)?;
         writeln!(out, "{}:{row_type},", ident(&s.name)).unwrap();
@@ -1435,6 +1439,7 @@ impl Wire for {id} {{
             writeln!(out, "maintained_{i}:{},", v.ty).unwrap();
         }
     }
+    if let Some(r)=relations{for j in &r.joins{if j.site==ink_core::maintained_relations::Site::Keep{retained.keeps.remove(&j.name);}else{retained.queries.remove(&j.name);}let prefix=if j.site==ink_core::maintained_relations::Site::Keep{"retained_keep_"}else{"retained_query_"};let cache=format!("{prefix}{}",ident(&j.name));retained.caches.retain(|(name,_)|*name!=cache);}}
     for k in p.keeps.iter().filter(|k| retained.keeps.contains(&k.name)) {
         writeln!(out, "retained_keep_{}:Option<{}>,", ident(&k.name), ty(&k.ty)?).unwrap();
     }
@@ -1444,6 +1449,7 @@ impl Wire for {id} {{
     out.push_str("}\nimpl Default for State {fn default()->Self{Self::new()}}\nimpl State {pub fn parallel_statistics()->Json{let(n,ids,last)=temporary::ink_parallel_statistics();json!({\"workers\":n,\"workerIds\":ids,\"lastWorkerIds\":last})} pub fn new()->Self{");
     if !p.frozen.is_empty(){out.push_str("let mut state=");}
     out.push_str("Self{version:0,staged:vec![],outbox:vec![],undo:vec![],host:None,changes:None,\n");
+    if relations.is_some(){out.push_str("relations:None,relation_action:false,\n");}
     for s in &p.states {
         let constructor = "InkTable::new()";
         writeln!(out, "{}:{constructor},", ident(&s.name)).unwrap();
@@ -1478,9 +1484,8 @@ impl Wire for {id} {{
         if !views.is_empty(){out.push_str("state.rebuild_maintained();");}
         out.push_str("state}\n");
     }
-    for v in views {
-        out.push_str(&v.methods);
-    }
+    for v in views {out.push_str(&v.methods);}
+    if let Some(r)=relations{out.push_str(&r.methods);}
     if views.iter().any(|v| v.extremum.is_some()) {
         // The fixed multiset controller for word extremum views.
         out.push_str("fn multiset_add(m:&mut std::collections::BTreeMap<u64,u64>,c:u64){*m.entry(c).or_insert(0)+=1;}\nfn multiset_remove(m:&mut std::collections::BTreeMap<u64,u64>,c:u64){if let std::collections::btree_map::Entry::Occupied(mut e)=m.entry(c){if *e.get()>1{*e.get_mut()-=1;}else{e.remove();}}}\n");
@@ -1498,7 +1503,7 @@ impl Wire for {id} {{
         }
         out.push_str("}\n");
     }
-    out.push_str("pub fn begin_transaction(&mut self)->Result<bool,String>{if self.host.is_some()||!self.undo.is_empty()||!self.staged.is_empty(){return Err(\"transaction already in progress\".into())}self.host=Some(HostTransaction{version:self.version,removed:vec![]});Ok(true)}\n pub fn commit_transaction(&mut self){self.host=None;self.undo.clear();self.clear_journal_keys();}\n pub fn rollback_transaction(&mut self){if let Some(host)=self.host.take(){self.rollback();self.version=host.version;self.outbox.retain(|e|e.commit<=host.version);let mut restored=host.removed;restored.append(&mut self.outbox);self.outbox=restored;}}\n");
+    out.push_str("pub fn begin_transaction(&mut self)->Result<bool,String>{if self.host.is_some()||!self.undo.is_empty()||!self.staged.is_empty(){return Err(\"transaction already in progress\".into())}self.host=Some(HostTransaction{version:self.version,removed:vec![]});Ok(true)}\n pub fn commit_transaction(&mut self){self.host=None;self.undo.clear();self.clear_journal_keys();}\n pub fn rollback_transaction(&mut self){if let Some(host)=self.host.take(){self.rollback();self.version=host.version;self.outbox.retain(|e|e.commit<=host.version);let mut restored=host.removed;restored.retain(|e|e.commit<=host.version);restored.append(&mut self.outbox);self.outbox=restored;}}\n");
     out.push_str("pub fn version(&self)->u64{self.version}\npub fn outbox(&self)->&[Event]{&self.outbox}\npub fn acknowledge_through(&mut self,commit:u64,position:u64){let old=std::mem::take(&mut self.outbox);for e in old{if(e.commit,e.position)>(commit,position){self.outbox.push(e)}else if let Some(host)=&mut self.host{host.removed.push(e)}}}\n");
     if let Some(typed)=crate::typed_snapshot::checkpoint(p,layout){
         out.push_str("pub fn checkpoint(&self)->Result<Vec<u8>,String>{self.checkpoint_with_limits(SnapshotLimits::default())}\npub fn checkpoint_with_limits(&self,limits:SnapshotLimits)->Result<Vec<u8>,String>{if (self.host.is_none()&&!self.undo.is_empty())||!self.staged.is_empty(){return Err(\"checkpoint requires transaction boundary\".into())}let layout=snapshot_layout();");
@@ -1576,6 +1581,7 @@ impl Wire for {id} {{
         )
         .unwrap();
 
+        if let Some(r)=relations{out.push_str(&r.before_write(&s.name));}
         let on_table: Vec<usize> = views.iter().enumerate().filter(|(_, v)| v.table == s.name).map(|(i, _)| i).collect();
         if !on_table.is_empty() {
             // Each maintained fold moves by the cell's old and new rows before
@@ -1654,6 +1660,10 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
             writeln!(out, "Undo::Maintained{i}(old)=>{{self.maintained_{i}=old;}},").unwrap();
         }
     }
+    if let Some(r)=relations{
+        out.push_str("Undo::RelationsInit=>{self.relations=None;},");
+        for(i,_)in r.projections.iter().enumerate(){writeln!(out,"Undo::Relation{i}(key,old,totals)=>{{if let Some(c)=self.relations.as_mut(){{Self::relation_{i}_restore(c,key,old);c.totals=totals;}}}},").unwrap();}
+    }
     out.push_str("}}");
     for (cache, _) in &retained.caches {
         write!(out, "self.{cache}=None;").unwrap();
@@ -1669,7 +1679,9 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
         let body = emitter.expr(&k.value, &Env::new(), Some(&k.ty))?.0;
         let id = ident(&k.name);
         let t = ty(&k.ty)?;
-        if let Some(i) = views.iter().position(|v| v.keep == k.name && v.grouped.is_none()) {
+        if let Some(i)=relations.and_then(|r|r.joins.iter().position(|j|j.site==ink_core::maintained_relations::Site::Keep&&j.name==k.name)){
+            writeln!(out,"fn keep_{id}(&mut self)->{t}{{self.ensure_relations();self.relations.as_ref().unwrap().totals[{i}]}}").unwrap();
+        }else if let Some(i) = views.iter().position(|v| v.keep == k.name && v.grouped.is_none()) {
             match views[i].extremum {
                 Some(ink_core::maintained::Order::Max) => writeln!(out, "fn keep_{id}(&mut self)->{t}{{self.maintained_{i}.keys().next_back().copied().unwrap_or({})}}", views[i].zero).unwrap(),
                 Some(ink_core::maintained::Order::Min) => writeln!(out, "fn keep_{id}(&mut self)->{t}{{self.maintained_{i}.keys().next().copied().unwrap_or({})}}", views[i].zero).unwrap(),
@@ -1749,7 +1761,9 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
         emitter.reset_ownership(&a.params, &a.body);
         let body = emitter.block(&a.body, &mut a.params.iter().cloned().collect(), &a.result)?;
         emitter.clear_ownership();
-        if let Some((i, v)) = views.iter().enumerate().find(|(_, v)| v.grouped.is_some() && v.keep == a.name) {
+        if let Some(i)=relations.and_then(|r|r.joins.iter().position(|j|j.site==ink_core::maintained_relations::Site::Query&&j.name==a.name)){
+            writeln!(out,"fn action_{id}(&mut self)->{result}{{self.ensure_relations();self.relations.as_ref().unwrap().totals[{i}]}}").unwrap();
+        }else if let Some((i, v)) = views.iter().enumerate().find(|(_, v)| v.grouped.is_some() && v.keep == a.name) {
             // A grouped view answers its query by one lookup.
             writeln!(out,"#[allow(unused_parens)] fn action_{id}(&mut self,{params})->{result}{{self.maintained_{i}.get(&({})).copied().unwrap_or({})}}", v.grouped.as_ref().unwrap(), v.zero).unwrap();
         } else if retained.queries.contains(&a.name) {
@@ -1762,7 +1776,9 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
             let copied=a.params.iter().map(|(n,_)|format!("{}.clone()",ident(n))).collect::<Vec<_>>().join(",");
             writeln!(out,"if !self.action_{}({copied}){{return Err(\"contract precondition failed\".into());}}",ident(guard)).unwrap();
         }
+        if relations.is_some()&&a.kind==ActionKind::Change{out.push_str("self.relation_action=true;");}
         writeln!(out,"self.clear_journal_keys();let mark=self.undo.len();let result=self.action_{id}({args});").unwrap();
+        if relations.is_some()&&a.kind==ActionKind::Change{out.push_str("self.relation_action=false;");}
         if a.kind == ActionKind::Query {
             out.push_str(
                 "Ok(OutcomeView{result,committed:false,version:self.version,events:&[]})}\n",
