@@ -499,6 +499,61 @@ impl Emitter<'_> {
         let Ok(schema)=ink_core::column_codec::schema(self.p,&record)else{return 0};
         schema.fields.iter().enumerate().filter(|(_, (n,_))|p.column_maps().fields(&self.prefix,path).contains(n)).fold(0,|mask,(i,_)|mask|(1<<i))
     }
+    // A continuation chain shares one lexical scope. Walk its spine without
+    // retaining the large expression-emitter frame or re-inferring each suffix.
+    // Keep the same Rust blocks, drop order and fresh names as recursive emission.
+    fn binding_block(&mut self, mut rest: &Expr, env: &Env, result: &Type) -> LangResult<String> {
+        use std::fmt::Write;
+        let mut local = env.clone();
+        let mut code = String::new();
+        let mut depth = 0;
+        while let Expr::Let(name, annotation, value, body) = rest {
+            let ty = self.infer(value, &local, annotation.as_deref())?;
+            // Borrow immutable lexical projections only when the root cannot
+            // move separately. Keep the owned, final-use and size guards.
+            let moving = matches!(value.as_ref(), Expr::Var(root)
+                if local.get(root).is_some_and(|(v, _)|
+                    !self.borrowed_bindings.contains(v) && !self.live_loans.contains(v)))
+                && self.last_uses.contains(value);
+            let alias = if !ink_core::local_collections::owned(&ty, self.p)
+                && !moving
+                && matches!(&ty, Type::Named(_) | Type::List(_))
+                && ink_core::analysis::node_count(body, 256).is_some()
+            {
+                ink_core::collection_facts::lexical_projection(value).and_then(|(root, _)| {
+                    if root != name && !ink_core::analysis::references_free(body, root) {
+                        self.lexical_place(value, &local)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let initial = match &alias {
+                Some(place) => format!("&({place})"),
+                None => self.expr(value, &local, Some(&ty))?,
+            };
+            let v = self.fresh();
+            let reference = if alias.is_some() { "&" } else { "" };
+            write!(
+                code,
+                "{{let {v}:{reference}{}={initial};",
+                crate::state_native::ty(&ty)?
+            )
+            .unwrap();
+            if alias.is_some() {
+                self.borrowed_bindings.insert(v.clone());
+            }
+            local.insert(name.clone(), (v, ty));
+            rest = body;
+            depth += 1;
+        }
+        code.push_str(&self.expr(rest, &local, Some(result))?);
+        code.extend(std::iter::repeat_n('}', depth));
+        Ok(code)
+    }
+
     fn expr(&mut self, e: &Expr, env: &Env, want: Option<&Type>) -> LangResult<String> {
         let t = self.infer(e, env, want)?;
         Ok(match e {
@@ -543,28 +598,11 @@ impl Emitter<'_> {
                     format!("({x}).wrapping_neg()")
                 }
             }
-            Expr::Let(n, annotation, a, b) => {
-                let at = self.infer(a, env, annotation.as_deref())?;
-                // An immutable lexical argument has already been evaluated.
-                // Keep a local alias and copy only when its value is observed.
-                // Exclude owned handles and any body that could separately move
-                // the containing root; large bodies retain the copying path.
-                let alias = if !ink_core::local_collections::owned(&at,self.p)
-                    && !(matches!(a.as_ref(),Expr::Var(root) if env.get(root).is_some_and(|(v,_)|!self.borrowed_bindings.contains(v) && !self.live_loans.contains(v))) && self.last_uses.contains(a))
-                    && matches!(&at,Type::Named(_)|Type::List(_))
-                    && ink_core::analysis::node_count(b,256).is_some() {
-                    ink_core::collection_facts::lexical_projection(a).and_then(|(root,_)|
-                        if root!=n && !ink_core::analysis::references_free(b,root){self.lexical_place(a,env)}else{None})
-                } else {None};
-                let initial = match &alias {Some(place)=>format!("&({place})"),None=>self.expr(a,env,Some(&at))?};
-                let v = self.fresh();
-                let mut local = env.clone();
-                let annotation = format!("{}{}",if alias.is_some(){"&"}else{""},crate::state_native::ty(&at)?);
-                local.insert(n.clone(), (v.clone(), at));
-                if alias.is_some(){self.borrowed_bindings.insert(v.clone());}
-                let body=self.expr(b,&local,Some(&t));
-                self.borrowed_bindings.remove(&v);
-                format!("{{let {v}:{annotation}={initial};{}}}",body?)
+            Expr::Let(..) => {
+                let outer = self.borrowed_bindings.clone();
+                let block = self.binding_block(e, env, &t);
+                self.borrowed_bindings = outer;
+                block?
             }
             Expr::Record(n, fields) => {
                 // Evaluate in source order, even when declaration order differs.
@@ -1313,13 +1351,21 @@ impl Emitter<'_> {
 impl Emitter<'_> {
     fn tail(&mut self, e: &Expr, env: &Env, f: &Function) -> LangResult<String> {
         Ok(match e {
-            Expr::Let(n, annotation, a, b) => {
-                let t = self.infer(a, env, annotation.as_deref())?;
-                let value = self.expr(a, env, Some(&t))?;
-                let v = self.fresh();
+            Expr::Let(..) => {
+                use std::fmt::Write;
+                let mut code = String::new();
                 let mut local = env.clone();
-                local.insert(n.clone(), (v.clone(), t));
-                format!("let {v}={value};{}", self.tail(b, &local, f)?)
+                let mut rest = e;
+                while let Expr::Let(n, annotation, a, b) = rest {
+                    let t = self.infer(a, &local, annotation.as_deref())?;
+                    let value = self.expr(a, &local, Some(&t))?;
+                    let v = self.fresh();
+                    write!(code, "let {v}={value};").unwrap();
+                    local.insert(n.clone(), (v, t));
+                    rest = b;
+                }
+                code.push_str(&self.tail(rest, &local, f)?);
+                code
             }
             Expr::Call(n, a) if n == "choose" => format!(
                 "if {} {{{}}}else{{{}}}",
@@ -1425,6 +1471,31 @@ mod tests {
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn sequential_bindings_emit_in_order_on_a_small_stack() {
+        let mut text = String::from("module Series; fn series(v0:u32)->u32{");
+        let mut expected = String::new();
+        let mut previous = String::from("l_v0");
+        for i in 0..48 {
+            text.push_str(&format!("let v{}:u32=v{i}+1;", i + 1));
+            expected.push_str(&format!(
+                "{{let ink_local_{i}:u32=({previous}).wrapping_add(1u32);"
+            ));
+            previous = format!("ink_local_{i}");
+        }
+        text.push_str("return v48;}");
+        expected.push_str(&previous);
+        expected.push_str(&"}".repeat(48));
+        let program = parse(&text).unwrap();
+        let generated = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || body(&program, &program.functions[0]).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(generated, expected);
+    }
 
     #[test]
     fn borrowed_fold_rows_preserve_owned_accumulators_captures_and_escaping_values() {

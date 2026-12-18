@@ -6,6 +6,12 @@ definitions. `definition_native::lower` accepts a core-owned `CheckedDefinition`
 be deserialised or constructed by assigning public fields. Proof checking and
 selection authority live in ink-core.
 
+The pure emitter walks consecutive `let` bindings in order, including bindings
+before a tail call. Each initializer sees the previous scope. The emitted Rust
+retains its lexical blocks and drop order. The test
+`sequential_bindings_emit_in_order_on_a_small_stack` checks all 48 initializers
+and the final expression on a 1 MiB thread stack.
+
 `cargo run --release -- DEFINITIONS.json -o program.rs` rechecks an
 `ink-definition-lowering-input-v1` request, emits Rust and prints its receipt.
 The request contains schema 1, semantics, bundle, exports and optional selection.
