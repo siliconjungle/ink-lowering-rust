@@ -13,11 +13,16 @@ use std::fmt::Write;
 
 const HEADER: &str = "#![allow(non_camel_case_types,non_snake_case,unused_variables,unused_parens,unused_imports,unused_braces,unused_mut,dead_code)]\n";
 
+/// Generated source only. Deserializing an emission confers no validation.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Library {
     pub name: String,
     pub dependencies: Vec<String>,
     pub source: String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Project {
     pub source: String,
     pub libraries: Vec<Library>,

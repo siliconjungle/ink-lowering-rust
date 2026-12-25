@@ -1144,6 +1144,9 @@ const ABI_CONTRACT_FILE: &str = "ink-abi-contract.json";
 const WIRE_CONTRACT_FILE: &str = "ink-wire-contract.json";
 
 /// Literal Rust and the adjacent input files read by its `include_str!` declarations.
+/// A serialized emission carries source bytes, never a checked module or plan.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectSource {
     pub source: String,
     abi_contract: String,
