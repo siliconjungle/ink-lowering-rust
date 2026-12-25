@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 [dependencies]
-ink-native-support = { git = "https://github.com/siliconjungle/ink-native-support", rev = "1f44aee121d91edc9135211e693b48c9e6c40d1c" }
+ink-native-support = { git = "https://github.com/siliconjungle/ink-native-support", rev = "a23d2bfc6d0c095b2d9a8baea37d14ef295876dd" }
 ink-abi = { git = "https://github.com/siliconjungle/ink-abi", rev = "fe1d769fa8093dfac563b258329c49ee511d7156" }
 ink-core = { git = "https://github.com/siliconjungle/ink-lang", rev = "5e09a789ce46608cd640f79cd6250c1365dfe7a4" }
 serde = { version = "1", features = ["derive"] }

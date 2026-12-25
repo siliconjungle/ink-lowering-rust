@@ -28,6 +28,10 @@
     {
       "path": "storage-retention.json",
       "reason": "Repository source/history or exact dependency validation input; existing generated outputs require separate classification."
+    },
+    {
+      "path": "src/native_app.rs",
+      "reason": "Source or reproducibility input for the native Ink application toolchain."
     }
   ],
   "safe_to_remove": []

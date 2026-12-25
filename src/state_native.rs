@@ -1,6 +1,7 @@
 //! Typed Rust lowering for the checked stateful subset. Generated programs do
 //! not depend on this crate and do not carry an AST or expression evaluator.
 use crate::ownership::{self, Uses};
+use crate::native_app::{Output as NativeOutput, sharing};
 use crate::{syntax::*, LangResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -340,7 +341,7 @@ impl Emitter<'_> {
                                 if let Expr::Var(v) = &**base {
                                     // The final read of an owned record may move
                                     // the field out (a partial move).
-                                    let code = if self.read_field(v, f) {
+                                    let code = if self.read_field(v, f) && !sharing::shared(n) {
                                         format!("{}.{}", ident(v), ident(f))
                                     } else {
                                         format!("{}.{}.clone()", ident(v), ident(f))
@@ -400,7 +401,7 @@ impl Emitter<'_> {
                     ))
                 }
                 (
-                    format!("{}{{{}}}", ident(n), fields.join(",")),
+                    sharing::literal(n, fields.join(",")),
                     T::Named(n.clone()),
                 )
             }
@@ -1076,7 +1077,7 @@ pub fn emit_selected_with_table_storage(selected:&ink_core::optimisation::Checke
 
 fn lower_selected(selected: &ink_core::optimisation::CheckedSelection, storage: TableStorage) -> LangResult<Emission> {
     let layout = crate::snapshot::selected_layout(selected)?;
-    emit_with_layout(selected.module(), &layout, storage, None, None, None)
+    emit_with_layout(selected.module(), &layout, storage, None, None, None, None)
 }
 
 fn floating(t: &Type, p: &Program, seen: &mut BTreeSet<String>) -> bool {
@@ -1116,7 +1117,7 @@ pub fn emit_checked_with_table_storage(module: &ink_core::core::CheckedModule, s
 
 fn lower_checked(module: &ink_core::core::CheckedModule, storage: TableStorage) -> LangResult<Emission> {
     let layout = crate::snapshot::layout(module.program())?;
-    emit_with_layout(module, &layout, storage, None, None, None)
+    emit_with_layout(module, &layout, storage, None, None, None, None)
 }
 
 pub fn emit_planned(plan: &ink_core::planning::CheckedPlan) -> LangResult<String> {
@@ -1137,7 +1138,7 @@ fn lower_planned(plan: &ink_core::planning::CheckedPlan) -> LangResult<Emission>
     };
     let views=plan.maintained().map(|v|crate::maintained_native::views(plan.module(),v)).transpose()?;
     let relations=plan.relations().map(|r|crate::relational_native::lower(plan.module(),r)).transpose()?;
-    emit_with_layout(plan.module(),&layout,storage,plan.physical(),views.as_ref(),relations.as_ref())
+    emit_with_layout(plan.module(),&layout,storage,plan.physical(),views.as_ref(),relations.as_ref(),None)
 }
 const ABI_CONTRACT_FILE: &str = "ink-abi-contract.json";
 const WIRE_CONTRACT_FILE: &str = "ink-wire-contract.json";
@@ -1202,7 +1203,17 @@ impl Emission {
     }
 }
 
-fn emit_with_layout(module: &ink_core::core::CheckedModule, layout: &crate::snapshot_wire::Layout, storage: TableStorage, physical: Option<&ink_core::physical::CheckedPhysicalPlan>, maintained: Option<&crate::maintained_native::Views>, relations:Option<&crate::relational_native::Code>) -> LangResult<Emission> {
+pub(crate) fn native_source(
+    module: &ink_core::core::CheckedModule,
+    layout: &crate::snapshot_wire::Layout,
+    storage: TableStorage,
+    physical: Option<&ink_core::physical::CheckedPhysicalPlan>,
+    output: &mut NativeOutput,
+) -> LangResult<String> {
+    emit_with_layout(module, layout, storage, physical, None, None, Some(output)).map(|e|e.body)
+}
+
+fn emit_with_layout(module: &ink_core::core::CheckedModule, layout: &crate::snapshot_wire::Layout, storage: TableStorage, physical: Option<&ink_core::physical::CheckedPhysicalPlan>, maintained: Option<&crate::maintained_native::Views>, relations:Option<&crate::relational_native::Code>, mut native:Option<&mut NativeOutput>) -> LangResult<Emission> {
     let p = module.program();
     let views: &[crate::maintained_native::View] = maintained.map(|v| v.0.as_slice()).unwrap_or(&[]);
     let _column_scope=crate::columns::scope(physical)?;
@@ -1222,6 +1233,9 @@ fn emit_with_layout(module: &ink_core::core::CheckedModule, layout: &crate::snap
         lazy_done: false,
     };
     let mut out = String::new();
+    // Typed applications call checked actions directly. Constructing a dynamic
+    // ABI expands every nested type at every call site, even for private helpers.
+    let bridge = if native.is_some() {None} else {
     // Serialize the declarations once; each description then borrows them.
     let declared = Declared::new(p)?;
     let describe = |t: &Type| declared.describe(t);
@@ -1232,19 +1246,31 @@ fn emit_with_layout(module: &ink_core::core::CheckedModule, layout: &crate::snap
     let abi_contract = serde_json::to_string(&contract).map_err(|e| e.to_string())?;
     // The binary value bridge below reads the same contract.
     let wire_contract = ink_abi::wire_contract::source_contract(p)?;
+    Some((abi_contract,wire_contract))
+    };
     out.push_str(ink_native_support::TYPED_VALUES_RUST_SOURCE);
+    if native.is_some(){
+        out.push_str(ink_native_support::SHARED_RECORD_RUST_SOURCE);
+    }
     out.push_str(ink_native_support::NUMERIC_INT_RUST_SOURCE);
+    if native.is_some() {out.push_str("\npub "); }
     out.push_str("\nmod temporary {\n");
     out.push_str(ink_native_support::OWNED_VALUES_RUST_SOURCE);
     match storage {
         TableStorage::IndexedSlots => out.push_str(ink_native_support::INDEXED_TABLE_RUST_SOURCE),
         TableStorage::Ordered => out.push_str("pub type InkTable<K,V> = std::collections::BTreeMap<K,V>; pub trait TableCapacity {fn reserve(&mut self,additional:usize);} impl<K,V> TableCapacity for InkTable<K,V>{fn reserve(&mut self,_:usize){}}"),
     }
-    out.push_str("\n}\nuse temporary::{OwnedMap,InkTable,ink_parallel_map,ink_parallel_update};\n");
+    out.push_str("\n}\n");
+    if native.is_some() {out.push_str("pub ");}
+    out.push_str("use temporary::{OwnedMap,InkTable,ink_parallel_map,ink_parallel_update};\n");
+    if native.is_some() {out.push_str("pub ");}
     out.push_str(if physical.is_some_and(|p|p.plan().buffers==ink_core::physical::Buffers::Direct) {
         "use temporary::DirectBuffer as OwnedBuffer;\n"
     }else{"use temporary::OwnedBuffer;\n"});
-    if storage==TableStorage::Ordered {out.push_str("use temporary::TableCapacity;\n");}
+    if storage==TableStorage::Ordered {
+        if native.is_some() {out.push_str("pub ");}
+        out.push_str("use temporary::TableCapacity;\n");
+    }
     out.push_str(r#"
 impl<T:Clone> Wire for OwnedBuffer<T>{fn from_json(_: &Json)->Result<Self,String>{Err("temporary storage is internal to a pure invocation".into())}fn to_json(&self)->Json{Json::Null}}
 impl<K:Ord+Clone+'static,V:Clone+'static> Wire for OwnedMap<K,V>{fn from_json(_: &Json)->Result<Self,String>{Err("temporary storage is internal to a pure invocation".into())}fn to_json(&self)->Json{Json::Null}}
@@ -1253,6 +1279,7 @@ impl<K:Ord+Clone+'static,V:Clone+'static> InkDataEq for OwnedMap<K,V>{fn ink_dat
 "#);
 
     out.push_str(&crate::columns::emit(p,physical)?);
+    let mut values=if native.is_some(){std::mem::take(&mut out)}else{String::new()};
     out.push_str("\nmod transaction {\n");
     out.push_str(ink_core::TRANSACTION_RUST_SOURCE);
     out.push_str("\n}\n");
@@ -1261,13 +1288,14 @@ impl<K:Ord+Clone+'static,V:Clone+'static> InkDataEq for OwnedMap<K,V>{fn ink_dat
     out.push_str(ink_core::SNAPSHOT_WIRE_RUST_SOURCE);
     out.push_str("\n}\npub use portable::Limits as SnapshotLimits;\n");
     out.push_str(ink_native_support::TYPED_SNAPSHOT_RUST_SOURCE);
+    let mut schema=crate::snapshot_code::Builder::new(native.is_some());
     writeln!(out,"fn snapshot_layout()->portable::Layout{{portable::Layout{{program:{:?},schema:{:?},roots:vec![",layout.program,layout.schema).unwrap();
     for (n, k, v) in &layout.roots {
         writeln!(
             out,
             "({n:?}.into(),{},{}),",
-            crate::snapshot_code::schema_code(k),
-            crate::snapshot_code::schema_code(v)
+            schema.code(k),
+            schema.code(v)
         )
         .unwrap();
 
@@ -1277,11 +1305,13 @@ impl<K:Ord+Clone+'static,V:Clone+'static> InkDataEq for OwnedMap<K,V>{fn ink_dat
         writeln!(
             out,
             "({n:?}.into(),{}),",
-            crate::snapshot_code::schema_code(t)
+            schema.code(t)
         )
         .unwrap();
     }
     out.push_str("]}}\n");
+    out.push_str(&schema.helpers);
+    if native.is_some(){std::mem::swap(&mut out,&mut values);}
     // Nominal IDs remain distinct types even though their native storage is u128.
     for n in &p.ids {
         let id = ident(n);
@@ -1294,7 +1324,10 @@ impl Wire for {id} {{
 "#).unwrap();
     }
     for (n, fs) in &p.records {
-        let id = ident(n);
+        let id = sharing::fields(n);
+        if sharing::shared(n) {
+            writeln!(out,"pub type l_{n}=InkShared<{id}>;").unwrap();
+        }
         let fields = fs
             .iter()
             .map(|(f, t)| Ok(format!("pub {}:{}", ident(f), field_ty(n, t, p)?)))
@@ -1305,7 +1338,10 @@ impl Wire for {id} {{
         } else {
             ",Eq"
         };
-        writeln!(out,"#[derive(Clone,Debug,PartialEq{eq})] pub struct {id}{{{fields}}}\nimpl Wire for {id} {{fn to_json(&self)->Json{{let mut object=serde_json::Map::new();").unwrap();
+        let debug=if native.as_ref().is_some_and(|app|!app.debug.contains(n)){""}else{"Debug,"};
+        writeln!(out,"#[derive(Clone,{debug}PartialEq{eq})] pub struct {id}{{{fields}}}").unwrap();
+        if native.as_ref().is_some_and(|app|!app.wire.contains(n)){continue;}
+        writeln!(out,"impl Wire for {id} {{fn to_json(&self)->Json{{let mut object=serde_json::Map::new();").unwrap();
         for (f, _) in fs {
             writeln!(out, "object.insert({f:?}.into(),self.{}.to_json());", ident(f)).unwrap();
         }
@@ -1357,7 +1393,7 @@ impl Wire for {id} {{
         writeln!(
             out,
             "impl InkDataEq for {} {{fn ink_data_eq(&self,other:&Self)->bool{{{}}}}}",
-            ident(n),
+            sharing::fields(n),
             if comparisons.is_empty() {
                 "true".into()
             } else {
@@ -1375,6 +1411,9 @@ impl Wire for {id} {{
         writeln!(out, "Self::{}(ref v)=>({n:?},v.to_json()),", ident(n)).unwrap();
     }
     out.push_str("}}}\n");
+    if let Some(app)=native.as_mut(){
+        app.values=std::mem::replace(&mut out,values);
+    }
     if let Some(r)=relations{out.push_str(&r.declarations);}
     out.push_str("enum Undo {\n");
     if let Some(r)=relations{out.push_str("RelationsInit,\n");for(i,p)in r.projections.iter().enumerate(){writeln!(out,"Relation{i}(u64,Option<(u64,{})>,[u64;{}]),",p.payload,r.joins.len()).unwrap();}}
@@ -1694,7 +1733,7 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
         }
     }
     let mut parallel_tasks = Vec::new();
-    for f in &p.functions {
+    for (index,f) in p.functions.iter().enumerate() {
         let inline_hint=if physical.is_some_and(|plan|plan.inlines_function(&f.name)){"#[inline(always)]\n"}else{""};
         let (body, tasks) = crate::pure_rust::body_with_tasks_planned(p, f, physical)?;
         parallel_tasks.extend(tasks);
@@ -1704,6 +1743,10 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
             .map(|(n, t)| Ok(format!("{}:{}", ident(n), ty(t)?)))
             .collect::<LangResult<Vec<_>>>()?
             .join(",");
+        if let Some(app)=native.as_mut(){
+            let signature=format!("fn function_{}(&self,{params})->{}",ident(&f.name),ty(&f.result)?);
+            app.method(index,inline_hint,&signature,&body);
+        }else{
         writeln!(
             out,
             "{inline_hint}{}fn function_{}(&self,{params})->{}{{{body}}}",
@@ -1720,6 +1763,7 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
             ty(&f.result)?
         )
         .unwrap();
+        }
         let loans=crate::pure_rust::parameter_loans(p,f,physical);
         if loans.iter().any(|b|*b){
             let (body,tasks)=crate::pure_rust::body_with_tasks_loans(p,f,physical,&loans)?;
@@ -1727,7 +1771,12 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
             let params=f.params.iter().zip(&loans).map(|((n,t),loan)|Ok(format!("{}:{}{}",ident(n),if *loan{"&"}else{""},ty(t)?))).collect::<LangResult<Vec<_>>>()?.join(",");
             let public=!ink_core::local_collections::owned(&f.result,p)
                 && !f.params.iter().any(|(_,t)|ink_core::local_collections::owned(t,p));
-            writeln!(out,"{inline_hint}{}fn ink_borrowed_function_{}(&self,{params})->{}{{{body}}}",if public{"pub "}else{""},ident(&f.name),ty(&f.result)?).unwrap();
+            if let Some(app)=native.as_mut(){
+                let signature=format!("fn ink_borrowed_function_{}(&self,{params})->{}",ident(&f.name),ty(&f.result)?);
+                app.method(index,inline_hint,&signature,&body);
+            }else{
+                writeln!(out,"{inline_hint}{}fn ink_borrowed_function_{}(&self,{params})->{}{{{body}}}",if public{"pub "}else{""},ident(&f.name),ty(&f.result)?).unwrap();
+            }
         }
     }
     for (_, method) in &parallel_tasks {
@@ -1790,6 +1839,10 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
         }
         writeln!(out,"pub fn invoke_{id}(&mut self,{params})->Result<Outcome<{result}>,String>{{self.invoke_view_{id}({args}).map(OutcomeView::into_owned)}}").unwrap();
     }
+    let Some((abi_contract,wire_contract))=bridge else{
+        out.push_str("}\n");
+        return Ok(Emission{storage,body:out,abi_contract:String::new(),wire_contract:String::new()});
+    };
     out.push_str("pub fn call_json(&mut self,name:&str,args:&Json)->Result<Json,String>{let args=args.as_array().ok_or(\"arguments must be a JSON array\")?;match name{\n");
     for f in &p.functions {
         if ink_core::local_collections::owned(&f.result, p)

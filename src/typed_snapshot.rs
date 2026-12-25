@@ -166,7 +166,16 @@ fn decoded(
   (Type::F32,Schema::F32)=>"f32::from_bits(reader.u32()?)".into(),(Type::F64,Schema::F64)=>"f64::from_bits(reader.u64()?)".into(),(Type::String,Schema::String)=>"std::str::from_utf8(reader.raw()?).map_err(|_|\"invalid UTF-8\")?.to_owned()".into(),(Type::Int,Schema::Int)=>"reader.integer()?".into(),
   (Type::Named(_),Schema::Id)=>format!("{}(u128::from_le_bytes(reader.take(16)?.try_into().unwrap()))",crate::state_native::ty(t)?),
   (Type::Named(n),Schema::Enum(_))=>{let variants=if n=="ArithmeticError"{vec!["Overflow".to_string()]}else{p.enums[n].clone()};let name=crate::state_native::ty(t)?;let mut body=String::from("match reader.u32()?{");for(i,v)in variants.iter().enumerate(){write!(body,"{i}=>{name}::l_{v},").unwrap();}body.push_str("_=>return Err(\"invalid enum tag\".into())}");body},
-  (Type::Named(n),Schema::Record(fields))=>{let mut body=format!("{}{{",crate::state_native::ty(t)?);for(f,s)in fields{let t=&p.records[n].iter().find(|(name,_)|name==f).ok_or("snapshot field")?.1;let v=decoded(p,t,s,depth+1,serial)?;write!(body,"l_{f}:{},",if crate::state_native::boxed_field(n,t,p){format!("Box::new({v})")}else{v}).unwrap();}body.push('}');body},
+  (Type::Named(n), Schema::Record(fields)) => {
+      let mut body = String::new();
+      for (f, s) in fields {
+          let t = &p.records[n].iter().find(|(name, _)| name == f).ok_or("snapshot field")?.1;
+          let v = decoded(p, t, s, depth + 1, serial)?;
+          let value = if crate::state_native::boxed_field(n, t, p) { format!("Box::new({v})") } else { v };
+          write!(body, "l_{f}:{value},").unwrap();
+      }
+      crate::native_app::sharing::literal(n, body)
+  },
   (Type::List(t),Schema::List(s))=>{let value=decoded(p,t,s,depth+1,serial)?;*serial+=1;let name=format!("snapshot_values_{serial}");let collection=crate::state_native::ty(&Type::List(t.clone()))?;format!("{{let count=reader.sequence()?;let mut {name}:{collection}=Default::default();for _ in 0..count{{{name}.push({value});}}{name}}}")},
   (Type::Vector(t,n),Schema::Vector(s,m))if n==m=>{let value=decoded(p,t,s,depth+1,serial)?;format!("[{}]",(0..*n).map(|_|value.clone()).collect::<Vec<_>>().join(","))},
   (Type::Option(t),Schema::Option(s))=>format!("match reader.byte()?{{0=>None,1=>Some({}),_=>return Err(\"invalid Option tag\".into())}}",decoded(p,t,s,depth+1,serial)?),

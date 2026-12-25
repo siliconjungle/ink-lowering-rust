@@ -1,5 +1,6 @@
 //! Literal lowering of every currently admitted pure expression. No AST runtime.
 use crate::{check, syntax::*, LangResult};
+use crate::native_app::sharing;
 use std::collections::BTreeMap;
 type Env = BTreeMap<String, (String, Type)>;
 fn references(e: &Expr, name: &str) -> bool {
@@ -376,7 +377,9 @@ impl Emitter<'_> {
         let boxed=crate::state_native::boxed_field(owner,&field_ty,self.p);
         let value=if boxed{format!("(*v.l_{field}).clone()")}else{format!("v.l_{field}.clone()")};
         let read=if matches!(container,Type::List(_)){format!("{storage}.get({position} as usize).map(|v|{value})")}else{format!("{storage}.with_item({position},|item|item.map(|v|{value}))")};
-        let absent=if boxed{format!("*{missing}.l_{field}")}else{format!("{missing}.l_{field}")};
+        let absent=if sharing::shared(owner){
+            if boxed{format!("(*{missing}.l_{field}).clone()")}else{format!("{missing}.l_{field}.clone()")}
+        }else if boxed{format!("*{missing}.l_{field}")}else{format!("{missing}.l_{field}")};
         Ok(Some(format!("{{let {selected}={{let {storage}={receiver_value};let {position}={index};{read}}};match {selected}{{Some(value)=>value,None=>{{let {missing}={fallback};{absent}}}}}}}")))
     }
 
@@ -624,7 +627,7 @@ impl Emitter<'_> {
                     bindings.push_str(&format!("let {v}={value};"));
                     fs.push(format!("l_{k}:{v}"));
                 }
-                format!("{{{bindings}l_{n}{{{}}}}}", fs.join(","))
+                format!("{{{bindings}{}}}",sharing::literal(n,fs.join(",")))
             }
             Expr::Field(x, n) => {
                 if let Expr::Var(en) = x.as_ref() {
@@ -655,7 +658,10 @@ impl Emitter<'_> {
                             // cannot be moved out. Scalars are read in place.
                             let observed=matches!(root,Expr::Var(name)if env.get(name).is_some_and(|(binding,_)|self.observed.contains(binding)))
                                 && !matches!(ft,Type::U32|Type::U64|Type::I32|Type::F32|Type::F64|Type::Bool|Type::Unit);
-                            if movable && !observed {
+                            let shared = movable && ink_core::collection_facts::lexical_projection(e)
+                                .and_then(|(name,path)|env.get(name).map(|(_,root)|sharing::through_shared(self.p,root,path)))
+                                .unwrap_or(false);
+                            if movable && !observed && !shared {
                                 return Ok(if crate::state_native::boxed_field(owner,ft,self.p){format!("*({place})")}else{place});
                             }
                             return Ok(if crate::state_native::boxed_field(owner, ft, self.p) {
