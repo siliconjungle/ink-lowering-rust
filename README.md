@@ -83,3 +83,16 @@ against its independent reference interpreter and JavaScript lowering.
 
 Project code and documentation are [MIT licensed](LICENSE). Third-party dependencies,
 vendored projects and research data retain their own licenses and notices.
+
+### Read-only list operations
+
+A checked chain of single-use word filters and maps can feed the ordinary
+wrapping sum loop directly. The core analysis requires total scalar callbacks
+and excludes shared results. A first-element read of a filtered list retains
+the first match and still drives the iterator to its end. Stable literal rows
+used exclusively for indexed reads can use private static slices. Public
+entries still return independent owned vectors.
+
+Physical plans retain their storage decisions. The literal paths also work
+with a checked plan containing only read loans. The typed environment cache
+is local to one function and compares lexical names and types on each use.

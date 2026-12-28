@@ -1216,7 +1216,13 @@ pub(crate) fn native_source(
     emit_with_layout(module, layout, storage, physical, None, None, Some(output)).map(|e|e.body)
 }
 
-fn emit_with_layout(module: &ink_core::core::CheckedModule, layout: &crate::snapshot_wire::Layout, storage: TableStorage, physical: Option<&ink_core::physical::CheckedPhysicalPlan>, maintained: Option<&crate::maintained_native::Views>, relations:Option<&crate::relational_native::Code>, mut native:Option<&mut NativeOutput>) -> LangResult<Emission> {
+fn emit_with_layout(module: &ink_core::core::CheckedModule, layout: &crate::snapshot_wire::Layout, storage: TableStorage, physical: Option<&ink_core::physical::CheckedPhysicalPlan>, maintained: Option<&crate::maintained_native::Views>, relations:Option<&crate::relational_native::Code>, native:Option<&mut NativeOutput>) -> LangResult<Emission> {
+    ink_core::declarations::indexed(module.program(), || {
+        emit_indexed(module, layout, storage, physical, maintained, relations, native)
+    })
+}
+
+fn emit_indexed(module: &ink_core::core::CheckedModule, layout: &crate::snapshot_wire::Layout, storage: TableStorage, physical: Option<&ink_core::physical::CheckedPhysicalPlan>, maintained: Option<&crate::maintained_native::Views>, relations:Option<&crate::relational_native::Code>, mut native:Option<&mut NativeOutput>) -> LangResult<Emission> {
     let p = module.program();
     let views: &[crate::maintained_native::View] = maintained.map(|v| v.0.as_slice()).unwrap_or(&[]);
     let _column_scope=crate::columns::scope(physical)?;
@@ -1238,18 +1244,28 @@ fn emit_with_layout(module: &ink_core::core::CheckedModule, layout: &crate::snap
     let mut out = String::new();
     // Typed applications call checked actions directly. Constructing a dynamic
     // ABI expands every nested type at every call site, even for private helpers.
-    let bridge = if native.is_some() {None} else {
-    // Serialize the declarations once; each description then borrows them.
-    let declared = Declared::new(p)?;
-    let describe = |t: &Type| declared.describe(t);
-    let functions=p.functions.iter().map(|f|Ok(serde_json::json!({"name":f.name,"params":f.params.iter().map(|(n,t)|Ok(serde_json::json!({"name":n,"type":describe(t)?}))).collect::<LangResult<Vec<_>>>()?,"result":describe(&f.result)?}))).collect::<LangResult<Vec<_>>>()?;
-    let actions=p.actions.iter().map(|a|Ok(serde_json::json!({"name":a.name,"params":a.params.iter().map(|(n,t)|Ok(serde_json::json!({"name":n,"type":describe(t)?}))).collect::<LangResult<Vec<_>>>()?,"result":describe(&a.result)?}))).collect::<LangResult<Vec<_>>>()?;
-    let contract =
-        serde_json::json!({"abi":ink_abi::VALUE_ABI,"functions":functions,"actions":actions});
-    let abi_contract = serde_json::to_string(&contract).map_err(|e| e.to_string())?;
-    // The binary value bridge below reads the same contract.
-    let wire_contract = ink_abi::wire_contract::source_contract(p)?;
-    Some((abi_contract,wire_contract))
+    let bridge = if native.is_some() {
+        None
+    } else {
+        let declared = Declared::new(p)?;
+        let named = p.records.keys()
+            .map(|name| Ok((name.clone(), declared.describe(&Type::Named(name.clone()))?)))
+            .collect::<LangResult<BTreeMap<_,_>>>()?;
+        let functions = p.functions.iter()
+            .map(|f| declared.signature(&f.name, &f.params, &f.result))
+            .collect::<LangResult<Vec<_>>>()?;
+        let actions = p.actions.iter()
+            .map(|a| declared.signature(&a.name, &a.params, &a.result))
+            .collect::<LangResult<Vec<_>>>()?;
+        // Both interfaces describe the complete source signatures. Avoid
+        // serializing the entire program (including bodies) into a second
+        // descriptor tree, then retaining both trees throughout emission.
+        let wire = ink_abi::wire_contract::described_contract(&functions, &named)?;
+        let mut contract = serde_json::json!({"abi":ink_abi::VALUE_ABI});
+        contract["functions"] = serde_json::Value::Array(functions);
+        contract["actions"] = serde_json::Value::Array(actions);
+        let abi = serde_json::to_string(&contract).map_err(|e| e.to_string())?;
+        Some((abi, wire, named))
     };
     out.push_str(ink_native_support::TYPED_VALUES_RUST_SOURCE);
     if native.is_some(){
@@ -1736,9 +1752,29 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
         }
     }
     let mut parallel_tasks = Vec::new();
+    use ink_core::collection_facts::tables::{LiteralTables, Table};
+    // A native application's parameter-only plan has already passed this
+    // check. Other physical choices retain their full original schedules.
+    let ordinary_lists = match physical {
+        Some(plan) if native.is_none() => crate::native_app::read_loans_only(plan.plan())?,
+        _ => true,
+    };
+    let tables = ordinary_lists.then(|| LiteralTables::analyse(p));
     for (index,f) in p.functions.iter().enumerate() {
         let inline_hint=if physical.is_some_and(|plan|plan.inlines_function(&f.name)){"#[inline(always)]\n"}else{""};
-        let (body, tasks) = crate::pure_rust::body_with_tasks_planned(p, f, physical)?;
+        let table = tables.as_ref().and_then(|t| t.definitions().get(&index));
+        let (mut body, tasks) = crate::pure_rust::body_with_tables(
+            p, f, physical, &vec![false; f.params.len()], tables.as_ref(), matches!(table, Some(Table::Literal))
+        )?;
+        if let Some(table) = table {
+            let (signature,private,public)=crate::literal_tables::method(f,index,table,&body)?;
+            if let Some(app)=native.as_mut() {
+                app.method(index, "", &signature, &private);
+            } else {
+                writeln!(out, "{signature}{{{private}}}").unwrap();
+            }
+            body = public;
+        }
         parallel_tasks.extend(tasks);
         let params = f
             .params
@@ -1769,7 +1805,9 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
         }
         let loans=crate::pure_rust::parameter_loans(p,f,physical);
         if loans.iter().any(|b|*b){
-            let (body,tasks)=crate::pure_rust::body_with_tasks_loans(p,f,physical,&loans)?;
+            let (body,tasks)=crate::pure_rust::body_with_tables(
+                p, f, physical, &loans, tables.as_ref(), false
+            )?;
             parallel_tasks.extend(tasks);
             let params=f.params.iter().zip(&loans).map(|((n,t),loan)|Ok(format!("{}:{}{}",ident(n),if *loan{"&"}else{""},ty(t)?))).collect::<LangResult<Vec<_>>>()?.join(",");
             let public=!ink_core::local_collections::owned(&f.result,p)
@@ -1842,7 +1880,7 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
         }
         writeln!(out,"pub fn invoke_{id}(&mut self,{params})->Result<Outcome<{result}>,String>{{self.invoke_view_{id}({args}).map(OutcomeView::into_owned)}}").unwrap();
     }
-    let Some((abi_contract,wire_contract))=bridge else{
+    let Some((abi_contract,wire_contract,named))=bridge else{
         out.push_str("}\n");
         return Ok(Emission{storage,body:out,abi_contract:String::new(),wire_contract:String::new()});
     };
@@ -1911,7 +1949,7 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
     out.push_str("\n}\npub use value_wire::Limits as ValueWireLimits;\n");
     out.push_str(ink_native_support::BINARY_VALUES_RUST_SOURCE);
     out.push_str(ink_native_support::DIRECT_VALUES_RUST_SOURCE);
-    out.push_str(&emit_binary_values(p, &wire_contract)?);
+    out.push_str(&emit_binary_values(p, &wire_contract, &named)?);
     Ok(Emission { storage, body: out, abi_contract, wire_contract: wire_contract.to_string() })
 }
 
@@ -1929,6 +1967,19 @@ impl Declared {
             enums: serde_json::to_value(&p.enums).map_err(json)?,
             ids: serde_json::to_value(&p.ids).map_err(json)?,
         })
+    }
+    fn signature(&self, name: &str, params: &[(String, Type)], result: &Type)
+        -> LangResult<serde_json::Value>
+    {
+        let fields = params.iter().map(|(name, ty)| {
+            let mut field = serde_json::json!({"name":name});
+            field["type"] = self.describe(ty)?;
+            Ok(field)
+        }).collect::<LangResult<Vec<_>>>()?;
+        let mut signature = serde_json::json!({"name":name});
+        signature["params"] = serde_json::Value::Array(fields);
+        signature["result"] = self.describe(result)?;
+        Ok(signature)
     }
     fn describe(&self, t: &Type) -> LangResult<serde_json::Value> {
         ink_abi::describe(t, &self.records, &self.enums, &self.ids)
@@ -1957,10 +2008,12 @@ fn referenced(root: &serde_json::Value, named: &BTreeMap<String, serde_json::Val
     found.into_iter().map(|name| (name.to_owned(), named[name].clone())).collect()
 }
 /// Type-directed codec emission; representation strategy still comes from plans.
-fn emit_binary_values(p: &Program, contract: &serde_json::Value) -> LangResult<String> {
+fn emit_binary_values(
+    p: &Program,
+    contract: &serde_json::Value,
+    named: &BTreeMap<String, serde_json::Value>,
+) -> LangResult<String> {
     let mut out = String::new();
-    let declared = Declared::new(p)?;
-    let named = p.records.keys().map(|n| Ok((n.clone(), declared.describe(&Type::Named(n.clone()))?))).collect::<LangResult<BTreeMap<_,_>>>()?;
     for n in &p.ids {
         let id = ident(n);
         writeln!(out, "impl BinaryValue for {id}{{fn from_binary(v:value_wire::Validated<'_>)->Result<Self,String>{{v.require_kind(\"id\")?;v.require_name({n:?})?;Ok(Self(u128::from_str_radix(v.text()?,16).map_err(|_|\"wire ID\")?))}}fn write_binary(&self,w:&mut value_wire::Encoder)->Result<(),String>{{w.frame(|w|w.bytes(format!(\"{{:032x}}\",self.0).as_bytes()))}}}}").unwrap();
@@ -1969,7 +2022,7 @@ fn emit_binary_values(p: &Program, contract: &serde_json::Value) -> LangResult<S
         // `named[n]` is this record's description. The schema check follows
         // references only, so the records it can reach decide the outcome.
         let root = named[n].clone();
-        let reachable = referenced(&root, &named);
+        let reachable = referenced(&root, named);
         if ink_abi::value_wire::Schema::new(root, reachable).is_err() { continue; }
         let id = ident(n);
         writeln!(out, "impl BinaryValue for {id}{{fn from_binary(v:value_wire::Validated<'_>)->Result<Self,String>{{v.require_kind(\"record\")?;v.require_name({n:?})?;let mut fields=v.fields()?;Ok(Self{{").unwrap();

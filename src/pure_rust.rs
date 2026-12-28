@@ -7,7 +7,10 @@ fn references(e: &Expr, name: &str) -> bool {
     ink_core::analysis::references_free(e, name)
 }
 
+use ink_core::collection_facts::tables::LiteralTables;
 struct Emitter<'a> {
+    inferred_types: std::cell::RefCell<check::Env>,
+    tables: Option<&'a LiteralTables<'a>>,
     p: &'a Program,
     physical: Option<&'a ink_core::physical::CheckedPhysicalPlan>,
     last_uses: ink_core::last_use::LastUses,
@@ -42,14 +45,16 @@ impl Emitter<'_> {
         n
     }
     fn infer(&self, e: &Expr, env: &Env, want: Option<&Type>) -> LangResult<Type> {
-        check::infer_context(
-            e,
-            &env.iter()
-                .map(|(k, (_, t))| (k.clone(), t.clone()))
-                .collect(),
-            self.p,
-            want,
-        )
+        // Keep only the last lexical environment. Generated variable names
+        // do not participate in typing. In particular a shadow that changes
+        // a type must rebuild the environment even if its size is unchanged.
+        let mut types = self.inferred_types.borrow_mut();
+        if types.len() != env.len()
+            || !types.iter().zip(env).all(|((name, ty), (n, (_, t)))| name == n && ty == t)
+        {
+            *types = env.iter().map(|(n, (_, t))| (n.clone(), t.clone())).collect();
+        }
+        check::infer_context(e, &types, self.p, want)
     }
     fn arithmetic(op: &str, a: &str, b: &str, t: &Type) -> String {
         if check::is_word(t) {
@@ -270,6 +275,16 @@ impl Emitter<'_> {
             return Ok(None);
         }
         stages.reverse();
+        self.sum_loop(source, stages, env, t).map(Some)
+    }
+
+    fn sum_loop(
+        &mut self,
+        source: &Expr,
+        stages: Vec<(&str, &Expr, Type, Type)>,
+        env: &Env,
+        t: &Type,
+    ) -> LangResult<String> {
         let (iterator, mut borrowed) = self.iterate(source, env, None)?;
         let acc = self.fresh();
         let mut current = self.fresh();
@@ -302,11 +317,11 @@ impl Emitter<'_> {
         // A loop rather than Iterator::fold: owned records move into each
         // iteration more cheaply, and scalar loops vectorise the same.
         let total = format!("{{let mut {acc}={};for {item} in ({iterator}) {{{body}}}{acc}}}", Self::zero(t));
-        Ok(Some(match t {
+        Ok(match t {
             Type::F32 => format!("temporary::ink_f32({total})"),
             Type::F64 => format!("temporary::ink_f64({total})"),
             _ => total,
-        }))
+        })
     }
     // Field projection copies the field value, not its containing record.
     // This is literal access to a checked place; it retains no borrowed value
@@ -350,37 +365,134 @@ impl Emitter<'_> {
             &&(self.last_uses.contains(root)||self.last_uses.contains_field(e))
     }
 
+    // A literal lookup of slot zero only needs to retain one match.
+    // Finish the same traversal (including all callbacks) and release the
+    // input loan before selecting a fallback. Never substitute find/any.
+    fn filtered_first(
+        &mut self,
+        receiver: &Expr,
+        index: &Expr,
+        env: &Env,
+        item: &Type,
+        projection: Option<(&str, &str)>,
+    ) -> LangResult<Option<String>> {
+        if !matches!(index, Expr::Num(0))
+            || self.tables.is_none()
+            || self.reservation.is_some()
+            || crate::columns::names(item).is_some()
+            || ink_core::local_collections::owned(item, self.p)
+        {
+            return Ok(None);
+        }
+        let mut stage = receiver;
+        while let Expr::Method(xs, method, _) = stage {
+            if method == "filter" {
+                let (iter, borrowed) = self.iterate(receiver, env, None)?;
+                let it = self.fresh();
+                let slot = self.fresh();
+                let result = match projection {
+                    Some((copied, moved)) => {
+                        let value = if borrowed { copied } else { moved };
+                        format!("{slot}.map(|v|{value})")
+                    }
+                    None if borrowed => format!("{slot}.cloned()"),
+                    None => slot.clone(),
+                };
+                return Ok(Some(format!(
+                    "{{let mut {it}={iter};let {slot}={it}.next();for _ in {it} {{}}{result}}}"
+                )));
+            }
+            if method != "map" {
+                break;
+            }
+            stage = xs;
+        }
+        Ok(None)
+    }
+
     // Observe a field of a lookup without first cloning the containing row.
     // Finish the short storage borrow before evaluating a missing-row fallback:
     // that fallback may write another scoped range of the same allocation.
-    fn projected_item(&mut self,e:&Expr,env:&Env)->LangResult<Option<String>>{
-        let Expr::Field(lookup,field)=e else{return Ok(None);};
-        let Expr::Method(receiver,method,args)=lookup.as_ref()else{return Ok(None);};
-        if method!="at_or"||args.len()!=2{return Ok(None);}
-        let container=self.infer(receiver,env,None)?;
-        let (Type::List(row)|Type::Buffer(row))=&container else{return Ok(None);};
-        let Type::Named(owner)=row.as_ref()else{return Ok(None);};
-        if ink_core::local_collections::owned(row,self.p)||crate::columns::names(row).is_some(){return Ok(None);}
-        let Some((_,field_ty))=self.p.records.get(owner).and_then(|fs|fs.iter().find(|(name,_)|name==field))else{return Ok(None);};
-        let field_ty=field_ty.clone();
-        // Moving the receiver's root while computing the index needs an owning
-        // snapshot; leave that case on the established literal path.
-        let receiver_value = if ink_core::collection_facts::lexical_projection(receiver).is_some() {
-            let Some(place) = self.lookup_place(receiver, &args[..1], env) else { return Ok(None); };
-            format!("&({place})")
-        } else {
-            self.expr(receiver, env, Some(&container))?
+    fn projected_item(&mut self, e: &Expr, env: &Env) -> LangResult<Option<String>> {
+        let Expr::Field(lookup, field) = e else {
+            return Ok(None);
         };
-        let index=self.expr(&args[0],env,Some(&Type::U32))?;
-        let fallback=self.expr(&args[1],env,Some(row))?;
-        let storage=self.fresh();let position=self.fresh();let selected=self.fresh();let missing=self.fresh();
-        let boxed=crate::state_native::boxed_field(owner,&field_ty,self.p);
-        let value=if boxed{format!("(*v.l_{field}).clone()")}else{format!("v.l_{field}.clone()")};
-        let read=if matches!(container,Type::List(_)){format!("{storage}.get({position} as usize).map(|v|{value})")}else{format!("{storage}.with_item({position},|item|item.map(|v|{value}))")};
-        let absent=if sharing::shared(owner){
-            if boxed{format!("(*{missing}.l_{field}).clone()")}else{format!("{missing}.l_{field}.clone()")}
-        }else if boxed{format!("*{missing}.l_{field}")}else{format!("{missing}.l_{field}")};
-        Ok(Some(format!("{{let {selected}={{let {storage}={receiver_value};let {position}={index};{read}}};match {selected}{{Some(value)=>value,None=>{{let {missing}={fallback};{absent}}}}}}}")))
+        let Expr::Method(receiver, method, args) = lookup.as_ref() else {
+            return Ok(None);
+        };
+        if method != "at_or" || args.len() != 2 {
+            return Ok(None);
+        }
+        let container = self.infer(receiver, env, None)?;
+        let (Type::List(row) | Type::Buffer(row)) = &container else {
+            return Ok(None);
+        };
+        let Type::Named(owner) = row.as_ref() else {
+            return Ok(None);
+        };
+        if ink_core::local_collections::owned(row, self.p) || crate::columns::names(row).is_some() {
+            return Ok(None);
+        }
+        let Some((_, field_ty)) = self
+            .p
+            .records
+            .get(owner)
+            .and_then(|fs| fs.iter().find(|(name, _)| name == field))
+        else {
+            return Ok(None);
+        };
+        let field_ty = field_ty.clone();
+        let boxed = crate::state_native::boxed_field(owner, &field_ty, self.p);
+        let value = if boxed {
+            format!("(*v.l_{field}).clone()")
+        } else {
+            format!("v.l_{field}.clone()")
+        };
+        let take_field = |binding: &str| {
+            let field = if boxed {
+                format!("*{binding}.l_{field}")
+            } else {
+                format!("{binding}.l_{field}")
+            };
+            if sharing::shared(owner) {
+                format!("({field}).clone()")
+            } else {
+                field
+            }
+        };
+        let first = if matches!(container, Type::List(_)) {
+            self.filtered_first(receiver, &args[0], env, row, Some((&value, &take_field("v"))))?
+        } else {
+            None
+        };
+        let selected = if let Some(first) = first {
+            first
+        } else {
+            // Moving the receiver's root while computing the index needs an owning
+            // snapshot; leave that case on the established literal path.
+            let receiver_value = if ink_core::collection_facts::lexical_projection(receiver).is_some() {
+                let Some(place) = self.lookup_place(receiver, &args[..1], env) else {
+                    return Ok(None);
+                };
+                format!("&({place})")
+            } else {
+                self.expr(receiver, env, Some(&container))?
+            };
+            let index = self.expr(&args[0], env, Some(&Type::U32))?;
+            let storage = self.fresh();
+            let position = self.fresh();
+            let read = if matches!(container, Type::List(_)) {
+                format!("{storage}.get({position} as usize).map(|v|{value})")
+            } else {
+                format!("{storage}.with_item({position},|item|item.map(|v|{value}))")
+            };
+            format!("{{let {storage}={receiver_value};let {position}={index};{read}}}")
+        };
+        let fallback = self.expr(&args[1], env, Some(row))?;
+        let missing = self.fresh();
+        let absent = take_field(&missing);
+        let slot = self.fresh();
+        Ok(Some(format!("{{let {slot}={selected};match {slot}{{Some(value)=>value,None=>{{let {missing}={fallback};{absent}}}}}}}")))
     }
 
     fn lambda(&mut self,e:&Expr,env:&Env,params:&[Type],result:&Type)->LangResult<(Vec<String>,String)> {
@@ -502,6 +614,14 @@ impl Emitter<'_> {
         let Ok(schema)=ink_core::column_codec::schema(self.p,&record)else{return 0};
         schema.fields.iter().enumerate().filter(|(_, (n,_))|p.column_maps().fields(&self.prefix,path).contains(n)).fold(0,|mask,(i,_)|mask|(1<<i))
     }
+    fn list_items(&mut self, values: &[Expr], env: &Env, item: &Type) -> LangResult<String> {
+        Ok(values
+            .iter()
+            .map(|e| self.expr(e, env, Some(item)))
+            .collect::<LangResult<Vec<_>>>()?
+            .join(","))
+    }
+
     // A continuation chain shares one lexical scope. Walk its spine without
     // retaining the large expression-emitter frame or re-inferring each suffix.
     // Keep the same Rust blocks, drop order and fresh names as recursive emission.
@@ -511,7 +631,34 @@ impl Emitter<'_> {
         let mut code = String::new();
         let mut depth = 0;
         while let Expr::Let(name, annotation, value, body) = rest {
+            // Keep all original expression identities for last-use and loan
+            // analysis. Never bypass a selected physical implementation.
+            if self.tables.is_some() {
+                if let Some(chain) = ink_core::collection_facts::word_sum(rest, result, |n| {
+                    local.get(n).map(|(_, t)| t)
+                }) {
+                    let stages = chain.stages.into_iter()
+                        .map(|(op, callback, _)| (op, callback, result.clone(), result.clone()))
+                        .collect();
+                    code.push_str(&self.sum_loop(chain.source, stages, &local, result)?);
+                    code.extend(std::iter::repeat_n('}', depth));
+                    return Ok(code);
+                }
+            }
             let ty = self.infer(value, &local, annotation.as_deref())?;
+            if let Some((index, key)) = self.tables.and_then(|t| t.read(rest)) {
+                let arg = match key {
+                    Some(key) => self.expr(key, &local, Some(&Type::U32))?,
+                    None => String::new(),
+                };
+                let v = self.fresh();
+                write!(code, "{{let {v}=self.ink_literal_{index}({arg});").unwrap();
+                self.borrowed_bindings.insert(v.clone());
+                local.insert(name.clone(), (v, ty));
+                rest = body;
+                depth += 1;
+                continue;
+            }
             // Borrow immutable lexical projections only when the root cannot
             // move separately. Keep the owned, final-use and size guards.
             let moving = matches!(value.as_ref(), Expr::Var(root)
@@ -774,7 +921,7 @@ impl Emitter<'_> {
             ),
             Expr::Call(n,args)if n=="list"=>{
                 let Type::List(inner)=&t else{return Err("list type".into())};
-                let items=args.iter().map(|e|self.expr(e,env,Some(inner))).collect::<LangResult<Vec<_>>>()?.join(",");
+                let items=self.list_items(args,env,inner)?;
                 if crate::columns::names(inner).is_some(){format!("vec![{items}].into()")}else{format!("vec![{items}]")}
             }
             Expr::Call(n, args) if ink_core::word::primitive(n) => {
@@ -1089,16 +1236,11 @@ impl Emitter<'_> {
                 }
             }
             Expr::Call(n, args) => {
-                let f = self
-                    .p
-                    .functions
-                    .iter()
-                    .find(|f| &f.name == n)
-                    .ok_or("unknown function")?
-                    .clone();
+                let f = ink_core::declarations::function(self.p, n)
+                    .ok_or("unknown function")?;
                 let mut bindings = String::new();
                 let mut argv = vec![];
-                let loans=parameter_loans(self.p,&f,self.physical);
+                let loans=parameter_loans(self.p,f,self.physical);
                 // A loan capability is optional. When every eligible argument
                 // can move, keep the owning call so a returned or transferred
                 // aggregate does not get cloned inside the borrowed helper.
@@ -1254,6 +1396,10 @@ impl Emitter<'_> {
                 let collection=crate::state_native::ty(&t)?;
                 match n.as_str() {
                     "at_or" => {
+                        if let Some(first) = self.filtered_first(receiver, &args[0], env, &inner, None)? {
+                            let fallback = self.expr(&args[1], env, Some(&t))?;
+                            return Ok(format!("{{match {first}{{Some(v)=>v,None=>{fallback}}}}}"));
+                        }
                         let xs = if let Some(place) = self.lookup_place(receiver, args, env) {
                             format!("&({place})")
                         } else {
@@ -1407,6 +1553,7 @@ pub fn body(p: &Program, f: &Function) -> LangResult<String> {
 pub fn body_with_tasks(p: &Program, f: &Function) -> LangResult<(String, Vec<(String, String)>)> {
     body_with_tasks_planned(p,f,None)
 }
+#[cfg(test)]
 pub fn body_with_tasks_planned(p: &Program, f: &Function, physical: Option<&ink_core::physical::CheckedPhysicalPlan>) -> LangResult<(String, Vec<(String, String)>)> {
     body_with_tasks_loans(p,f,physical,&vec![false;f.params.len()])
 }
@@ -1421,7 +1568,16 @@ pub(crate) fn parameter_loans(p:&Program,f:&Function,physical:Option<&ink_core::
         && physical.is_some_and(|plan|ink_core::physical::parameter_read_site(&f.name,n).is_ok_and(|id|plan.borrows_read(&id))
             || ink_core::registry::identity(&Expr::Var(n.clone())).is_ok_and(|id|plan.borrows_read(&id)))).collect()
 }
+#[cfg(test)]
 pub(crate) fn body_with_tasks_loans(p:&Program,f:&Function,physical:Option<&ink_core::physical::CheckedPhysicalPlan>,loans:&[bool])->LangResult<(String,Vec<(String,String)>)>{
+    let tables=LiteralTables::default();
+    body_with_tables(p,f,physical,loans,physical.is_none().then_some(&tables),false)
+}
+
+pub(crate) fn body_with_tables(
+    p:&Program, f:&Function, physical:Option<&ink_core::physical::CheckedPhysicalPlan>,
+    loans:&[bool], tables:Option<&LiteralTables<'_>>, literal:bool,
+)->LangResult<(String,Vec<(String,String)>)>{
     if loans.len()!=f.params.len(){return Err("function borrow arity".into());}
     let env = f
         .params
@@ -1429,9 +1585,12 @@ pub(crate) fn body_with_tasks_loans(p:&Program,f:&Function,physical:Option<&ink_
         .map(|(n, t)| (n.clone(), (format!("l_{n}"), t.clone())))
         .collect();
     let mut emitter = Emitter {
+        tables,
         p,
         physical,
-        paths:ink_core::analysis::paths(&f.body),
+        inferred_types: Default::default(),
+        // Only physical bounds and column-map witnesses read source paths.
+        paths: physical.map(|_| ink_core::analysis::paths(&f.body)).unwrap_or_default(),
         last_uses: ink_core::last_use::analyse(&f.body, f.params.iter().map(|(n, _)| n.as_str())),
         borrowed_bindings:f.params.iter().zip(loans).filter(|(_,loan)|**loan).map(|((n,_),_)|format!("l_{n}")).collect(),
         live_loans:Default::default(),
@@ -1444,6 +1603,13 @@ pub(crate) fn body_with_tasks_loans(p:&Program,f:&Function,physical:Option<&ink_
         reservation: physical.and_then(|p|p.plan().reservations.iter().find(|r|r.function==f.name)).map(|_|Ok::<_,String>((ink_core::registry::identity(&f.body)?,"ink_reserved_capacity".into()))).transpose()?,
         reserved: false,
     };
+    if literal {
+        let (Expr::Call(_, values), Type::List(item)) = (&f.body,&f.result) else {
+            return Err("invalid literal table".into());
+        };
+        let items = emitter.list_items(values,&env,item)?;
+        return Ok((items,emitter.tasks));
+    }
     if !ink_core::recursion::recursive(f) {
         let body = emitter.expr(&f.body, &env, Some(&f.result))?;
         if let Some(reservation)=physical.and_then(|p|p.plan().reservations.iter().find(|r|r.function==f.name)) {
@@ -1477,6 +1643,39 @@ mod tests {
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn read_only_temporaries_keep_owned_fallbacks() {
+        let p = crate::syntax::parse(r#"module Temporaries;
+record Entry {key:u32,items:List<u32>,}
+fn staged(xs:List<u32>)->u32{
+    let kept=xs.filter(fn(x)=>x>0);let scores=kept.map(fn(x)=>x*3+1);return sum(scores);
+}
+fn shared(xs:List<u32>)->u32{let a=xs.filter(fn(x)=>x>0);return sum(a)+length(a);}
+fn first(rows:List<Entry>,k:u32)->List<u32>{
+    return rows.filter(fn(row)=>row.key==k).at_or(0,Entry{key:0,items:[]}).items;
+}
+fn retain(xs:List<u32>,k:u32)->u32{return xs.filter(fn(x)=>x>0).at_or(k,0);}
+fn zero()->List<f32>{return [1.0,-0.0];}
+fn next()->List<f32>{return [2.0];}
+fn row(i:u32)->List<f32>{return choose(i>=4,next(),zero());}
+fn sample(i:u32)->f32{let data=row(i);return data.at_or(i,0.0);}
+fn escape(i:u32)->List<f32>{let data=row(i);return data;}
+"#).unwrap();
+        let emitted = crate::state_native::emit(&p).unwrap();
+        let line = |name: &str| {
+            let prefix = format!("pub fn function_l_{name}(");
+            emitted.lines().find(|s|s.starts_with(&prefix)).unwrap()
+        };
+        assert!(!line("staged").contains(".collect::"));
+        assert!(line("shared").contains(".collect::"));
+        assert!(!line("first").contains(".collect::"));
+        assert!(line("first").contains(".next()"));
+        assert!(line("retain").contains(".collect::"));
+        assert!(line("sample").contains("self.ink_literal_"));
+        assert!(!line("escape").contains("self.ink_literal_"));
+        assert!(line("row").contains(".to_vec()"));
+    }
 
     #[test]
     fn sequential_bindings_emit_in_order_on_a_small_stack() {

@@ -73,6 +73,18 @@ fn reachable<'a>(p: &'a Program, roots: impl IntoIterator<Item = &'a Type>) -> B
     names
 }
 
+// A parameter-loan plan leaves all collection storage and operation
+// sites unchanged. Match the entire plan so new capabilities fail closed.
+pub(crate) fn read_loans_only(selected: &ink_core::physical::Plan) -> LangResult<bool> {
+    let loans: ink_core::physical::Plan = serde_json::from_value(serde_json::json!({
+        "schema":selected.schema,"semantics":selected.semantics,
+        "input_core_sha256":selected.input_core_sha256,
+        "borrow_reads":selected.borrow_reads
+    })).map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(selected).map_err(|e| e.to_string())?
+        == serde_json::to_value(loans).map_err(|e| e.to_string())?)
+}
+
 /// Emit a statically linked application. Only unmodified source and checked
 /// parameter loans are supported. No dynamic dispatch or Wasm ABI is exported.
 pub fn project(
@@ -91,16 +103,7 @@ pub fn project(
             return Err("native application needs a source-preserving parameter plan".into());
         }
         let physical = plan.physical().ok_or("expected physical parameter plan")?;
-        let selected = physical.plan();
-        let loans: ink_core::physical::Plan = serde_json::from_value(serde_json::json!({
-            "schema":selected.schema,"semantics":selected.semantics,
-            "input_core_sha256":selected.input_core_sha256,
-            "borrow_reads":selected.borrow_reads
-        }))
-        .map_err(|e| e.to_string())?;
-        if serde_json::to_value(selected).map_err(|e| e.to_string())?
-            != serde_json::to_value(loans).map_err(|e| e.to_string())?
-        {
+        if !read_loans_only(physical.plan())? {
             return Err("native application supports only checked read loans".into());
         }
         Some(physical)
