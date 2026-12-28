@@ -1045,9 +1045,9 @@ impl Emitter<'_> {
                 )
             }
             Expr::Method(x, n, args)
-                if matches!(self.infer(x, env, None)?, Type::Buffer(_) | Type::Map(..)) =>
+                if matches!(self.infer(x, env, check::method_receiver_context(n, Some(&t)))?, Type::Buffer(_) | Type::Map(..)) =>
             {
-                let xt = self.infer(x, env, None)?;
+                let xt = self.infer(x, env, check::method_receiver_context(n, Some(&t)))?;
                 // Map observers take &self. Keep a borrowed formal as a
                 // place instead of cloning the entire referent per lookup.
                 let xv = match (x.as_ref(), &xt, n.as_str()) {
@@ -1296,11 +1296,11 @@ impl Emitter<'_> {
             }
             Expr::Method(xs, n, args)
                 if matches!(
-                    self.infer(xs, env, None)?,
+                    self.infer(xs, env, check::method_receiver_context(n, Some(&t)))?,
                     Type::Option(_) | Type::Result(..)
                 ) =>
             {
-                let input = self.infer(xs, env, None)?;
+                let input = self.infer(xs, env, check::method_receiver_context(n, Some(&t)))?;
                 let place = if n == "fold" && self.physical.is_some()
                     && !ink_core::local_collections::owned(&input, self.p) {
                     self.borrowed_place(xs, env)
@@ -1400,7 +1400,7 @@ impl Emitter<'_> {
             }
             Expr::Method(xs, n, args) => {
                 let Type::List(inner) =
-                    self.infer(xs, env, if n == "filter" { Some(&t) } else { None })?
+                    self.infer(xs, env, check::method_receiver_context(n, Some(&t)))?
                 else {
                     return Err("list receiver".into());
                 };
