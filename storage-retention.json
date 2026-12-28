@@ -2,6 +2,10 @@
   "schema": 1,
   "keep": [
     {
+      "path": "src/pure_rust.rs",
+      "reason": "Preserve shared read-only Map argument lowering, its executable regression and the matching standalone core dependency."
+    },
+    {
       "path": ".gitignore",
       "reason": "Repository source/history or exact dependency validation input; existing generated outputs require separate classification."
     },

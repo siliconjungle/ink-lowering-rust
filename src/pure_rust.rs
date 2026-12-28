@@ -1048,7 +1048,13 @@ impl Emitter<'_> {
                 if matches!(self.infer(x, env, None)?, Type::Buffer(_) | Type::Map(..)) =>
             {
                 let xt = self.infer(x, env, None)?;
-                let xv = self.expr(x, env, None)?;
+                // Map observers take &self. Keep a borrowed formal as a
+                // place instead of cloning the entire referent per lookup.
+                let xv = match (x.as_ref(), &xt, n.as_str()) {
+                    (Expr::Var(name), Type::Map(..), "get_or" | "contains" | "keys" | "values" | "len") =>
+                        env.get(name).ok_or("missing map binding")?.0.clone(),
+                    _ => self.expr(x, env, None)?,
+                };
                 let (key, value) = match &xt {
                     Type::Buffer(inner) => (Type::U32, inner.as_ref()),
                     Type::Map(k, v) => (*k.clone(), v.as_ref()),
@@ -1248,6 +1254,12 @@ impl Emitter<'_> {
                 let loan_places:Vec<_>=args.iter().zip(&loans).enumerate().map(|(i,(e,loan))|{
                     if !*loan{return None;}
                     let (root,fields)=ink_core::collection_facts::lexical_projection(e)?;
+                    // Core only lends an affine map place to a proven
+                    // observer. A later move of this map or its parent is
+                    // rejected even when another argument reads the root.
+                    if matches!(&f.params[i].1, Type::Map(..)) {
+                        return self.lexical_place(e, env);
+                    }
                     // An immutable field can be lent even if a sibling owns
                     // temporary storage. A later use of that owner may move
                     // it while evaluating the rest of the arguments.
@@ -1559,14 +1571,20 @@ pub fn body_with_tasks_planned(p: &Program, f: &Function, physical: Option<&ink_
 }
 // Public entry points retain their owning ABI. A private implementation can
 // borrow immutable parameters whose lexical reads were independently admitted.
-// Computed arguments and projections out of affine owners are materialised
-// before borrowing; their owning temporaries live for the complete call.
+// Read-only map formals also support synchronous captures without a plan.
+// Computed arguments are materialised for the lifetime of the call.
 pub(crate) fn parameter_loans(p:&Program,f:&Function,physical:Option<&ink_core::physical::CheckedPhysicalPlan>)->Vec<bool>{
-    f.params.iter().map(|(n,t)|!ink_core::recursion::recursive(f)
-        && matches!(t, Type::List(_) | Type::Named(_) | Type::Option(_) | Type::Result(..))
-        && !ink_core::local_collections::owned(t, p)
-        && physical.is_some_and(|plan|ink_core::physical::parameter_read_site(&f.name,n).is_ok_and(|id|plan.borrows_read(&id))
-            || ink_core::registry::identity(&Expr::Var(n.clone())).is_ok_and(|id|plan.borrows_read(&id)))).collect()
+    let recursive = ink_core::recursion::recursive(f);
+    f.params.iter().enumerate().map(|(i,(n,t))| {
+        if recursive { return false; }
+        if matches!(t, Type::Map(..)) {
+            return ink_core::local_collections::readonly_map_parameter(p, f, i);
+        }
+        matches!(t, Type::List(_) | Type::Named(_) | Type::Option(_) | Type::Result(..))
+            && !ink_core::local_collections::owned(t, p)
+            && physical.is_some_and(|plan|ink_core::physical::parameter_read_site(&f.name,n).is_ok_and(|id|plan.borrows_read(&id))
+                || ink_core::registry::identity(&Expr::Var(n.clone())).is_ok_and(|id|plan.borrows_read(&id)))
+    }).collect()
 }
 #[cfg(test)]
 pub(crate) fn body_with_tasks_loans(p:&Program,f:&Function,physical:Option<&ink_core::physical::CheckedPhysicalPlan>,loans:&[bool])->LangResult<(String,Vec<(String,String)>)>{
@@ -1643,6 +1661,117 @@ mod tests {
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn readonly_map_calls_lend_captured_places_without_cloning() {
+        let p = ink_core::core::CheckedModule::from_source(
+            parse(
+                r#"module Maps;
+            record Used {assigned:Map<u32,u32>,}
+            fn known(k:u32,m:Map<u32,u32>)->Bool {return m.contains(k);}
+            fn edit(k:u32,m:Map<u32,u32>)->Bool {return known(k,m);}
+            fn keep(ids:List<u32>,used:Used)->List<Bool> {
+                let hits=ids.map(fn(k)=>edit(k,used.assigned));
+                return hits.concat([known(7,used.assigned)]);
+            }
+            fn order(ids:List<u32>,lookup:Map<u32,u32>)->List<u32> {
+                return ids.map(fn(k)=>lookup.get_or(k,99));
+            }
+            fn stopped(ids:List<u32>,index:Map<u32,u32>)->Bool {
+                let after=repeat_until(5,index,
+                    fn(acc)=>ids.map(fn(k)=>known(k,acc)).at_or(0,false),
+                    fn(i)=>fn(acc)=>acc.set(i,1));
+                return after.contains(2);
+            }
+            fn selected(groups:List<List<u32>>,index:Map<u32,u32>)->List<List<u32>> {
+                return groups.map(fn(ids)=>order(ids,index));
+            }
+        "#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .into_program();
+        // Deliberately omit Clone on both owner and map. Either copying the
+        // receiver or moving it into a repeated call must fail compilation.
+        let mut source = String::from(
+            r#"
+struct OwnedMap<K,V>(std::collections::BTreeMap<K,V>);
+impl OwnedMap<u32,u32> {
+    fn get(&self,k:&u32)->Option<u32>{self.0.get(k).copied()}
+    fn contains(&self,k:&u32)->bool{self.0.contains_key(k)}
+    fn set(mut self,k:u32,v:u32)->Self{self.0.insert(k,v);self}
+}
+struct l_Used {l_assigned:OwnedMap<u32,u32>}
+struct App;
+impl App {
+"#,
+        );
+        for f in &p.functions {
+            let loans = parameter_loans(&p, f, None);
+            for borrowed in [false, true] {
+                if borrowed && !loans.contains(&true) {
+                    continue;
+                }
+                let params = f
+                    .params
+                    .iter()
+                    .zip(&loans)
+                    .map(|((n, t), loan)| {
+                        let prefix = if borrowed && *loan { "&" } else { "" };
+                        format!("l_{n}:{prefix}{}", crate::state_native::ty(t).unwrap())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let (prefix, code) = if borrowed {
+                    (
+                        "ink_borrowed_",
+                        body_with_tasks_loans(&p, f, None, &loans).unwrap().0,
+                    )
+                } else {
+                    ("", body(&p, f).unwrap())
+                };
+                if f.name == "keep" {
+                    assert!(
+                        code.contains("self.ink_borrowed_function_l_edit("),
+                        "{code}"
+                    );
+                }
+                if f.name == "edit" && !borrowed {
+                    assert!(code.contains("self.function_l_known("), "{code}");
+                }
+                let result = crate::state_native::ty(&f.result).unwrap();
+                source.push_str(&format!(
+                    "fn {prefix}function_l_{}(&self,{params})->{result}{{{code}}}\n",
+                    f.name
+                ));
+            }
+        }
+        source.push_str(r#"
+}
+fn main(){
+    let table=||OwnedMap(std::collections::BTreeMap::from([(3,14),(5,25)]));
+    assert_eq!(App.function_l_keep(vec![3,7,3],l_Used{l_assigned:table()}),[true,false,true,false]);
+    assert!(!App.function_l_stopped(vec![1],table()));
+    assert!(App.function_l_stopped(vec![7],table()));
+    assert_eq!(App.function_l_selected(vec![vec![3,7,3],vec![5,3]],table()),[vec![14,99,14],vec![25,14]]);
+}
+"#);
+        let dir = std::env::temp_dir().join(format!("ink-map-calls-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("test.rs"), source).unwrap();
+        let out = Command::new("rustc")
+            .arg("--edition=2021")
+            .arg(dir.join("test.rs"))
+            .arg("-o")
+            .arg(dir.join("test"))
+            .output()
+            .unwrap();
+        let ran =
+            out.status.success() && Command::new(dir.join("test")).status().unwrap().success();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(ran, "{}", String::from_utf8_lossy(&out.stderr));
+    }
 
     #[test]
     fn read_only_temporaries_keep_owned_fallbacks() {
