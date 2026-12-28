@@ -5,6 +5,7 @@ use crate::native_app::{Output as NativeOutput, sharing};
 use crate::{syntax::*, LangResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+mod json_dispatch;
 
 pub(crate) fn ident(s: &str) -> String {
     format!("l_{s}")
@@ -1884,66 +1885,8 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
         out.push_str("}\n");
         return Ok(Emission{storage,body:out,abi_contract:String::new(),wire_contract:String::new()});
     };
-    out.push_str("pub fn call_json(&mut self,name:&str,args:&Json)->Result<Json,String>{let args=args.as_array().ok_or(\"arguments must be a JSON array\")?;match name{\n");
-    for f in &p.functions {
-        if ink_core::local_collections::owned(&f.result, p)
-            || f.params
-                .iter()
-                .any(|(_, t)| ink_core::local_collections::owned(t, p))
-        {
-            writeln!(
-                out,
-                "{:?}=>Err(\"temporary storage is internal to a pure invocation\".into()),",
-                f.name
-            )
-            .unwrap();
-            continue;
-        }
-        write!(out, "{:?}=>{{if args.len()!={}{{return Err({:?}.into());}}", f.name, f.params.len(), format!("{} expects {} arguments", f.name, f.params.len())).unwrap();
-        let mut argv = vec![];
-        for (i, (_, t)) in f.params.iter().enumerate() {
-            write!(
-                out,
-                "let a{i}=<{} as Wire>::from_json(&args[{i}])?;",
-                ty(t)?
-            )
-            .unwrap();
-            argv.push(format!("a{i}"));
-        }
-        if let Some(guard)=p.contracts.precondition_checks.get(&f.name){
-            writeln!(out,"if !self.function_{}({}){{return Err(\"contract precondition failed\".into());}}",ident(guard),argv.iter().map(|n|format!("{n}.clone()")).collect::<Vec<_>>().join(",")).unwrap();
-        }
-        writeln!(
-            out,
-            "Ok(self.function_{}({}).to_json())}},",
-            ident(&f.name),
-            argv.join(",")
-        )
-        .unwrap();
-    }
-    out.push_str("_=>Err(\"unknown function\".into())}}\n");
-    out.push_str("pub fn invoke_json(&mut self,name:&str,args:&Json)->Result<Json,String>{let args=args.as_array().ok_or(\"arguments must be a JSON array\")?;match name{\n");
-    for a in &p.actions {
-        write!(out, "{:?}=>{{if args.len()!={}{{return Err({:?}.into());}}", a.name, a.params.len(), format!("{} expects {} arguments", a.name, a.params.len())).unwrap();
-        let mut argv = vec![];
-        for (i, (_, t)) in a.params.iter().enumerate() {
-            write!(
-                out,
-                "let a{i}=<{} as Wire>::from_json(&args[{i}])?;",
-                ty(t)?
-            )
-            .unwrap();
-            argv.push(format!("a{i}"));
-        }
-        writeln!(
-            out,
-            "Ok(self.invoke_view_{}({})?.to_json())}},",
-            ident(&a.name),
-            argv.join(",")
-        )
-        .unwrap();
-    }
-    out.push_str("_=>Err(\"unknown action\".into())}}}\n");
+    json_dispatch::emit(&mut out, p)?;
+    out.push_str("}\n");
     out.push_str("\nmod value_wire {\n");
     out.push_str(ink_abi::VALUE_WIRE_RUST_SOURCE);
     out.push_str("\n}\npub use value_wire::Limits as ValueWireLimits;\n");
