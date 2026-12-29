@@ -4,6 +4,7 @@ pub mod machine_native;
 mod ownership;
 mod maintained_native;
 mod pure_rust;
+mod inline_layout;
 mod literal_tables;
 mod primitive_emit;
 pub mod snapshot_code;

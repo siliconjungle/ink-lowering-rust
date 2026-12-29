@@ -9,6 +9,7 @@ fn references(e: &Expr, name: &str) -> bool {
 
 use ink_core::collection_facts::tables::LiteralTables;
 struct Emitter<'a> {
+    record_layout: &'a crate::inline_layout::Layout<'a>,
     inferred_types: std::cell::RefCell<check::Env>,
     tables: Option<&'a LiteralTables<'a>>,
     p: &'a Program,
@@ -442,7 +443,7 @@ impl Emitter<'_> {
             return Ok(None);
         };
         let field_ty = field_ty.clone();
-        let boxed = crate::state_native::boxed_field(owner, &field_ty, self.p);
+        let boxed = self.record_layout.boxed(owner, &field_ty);
         let value = if boxed {
             format!("(*v.l_{field}).clone()")
         } else {
@@ -765,7 +766,7 @@ impl Emitter<'_> {
                         .ok_or("record field")?
                         .1;
                     let value = self.expr(e, env, Some(ft))?;
-                    let value = if crate::state_native::boxed_field(n, ft, self.p) {
+                    let value = if self.record_layout.boxed(n, ft) {
                         format!("Box::new({value})")
                     } else {
                         value
@@ -809,9 +810,9 @@ impl Emitter<'_> {
                                 .and_then(|(name,path)|env.get(name).map(|(_,root)|sharing::through_shared(self.p,root,path)))
                                 .unwrap_or(false);
                             if movable && !observed && !shared {
-                                return Ok(if crate::state_native::boxed_field(owner,ft,self.p){format!("*({place})")}else{place});
+                                return Ok(if self.record_layout.boxed(owner,ft){format!("*({place})")}else{place});
                             }
-                            return Ok(if crate::state_native::boxed_field(owner, ft, self.p) {
+                            return Ok(if self.record_layout.boxed(owner, ft) {
                                 format!("(*({place})).clone()")
                             } else {
                                 format!("({place}).clone()")
@@ -836,12 +837,12 @@ impl Emitter<'_> {
                         .ok_or("field")?
                         .1;
                     if ink_core::local_collections::owned(ft, self.p) {
-                        if crate::state_native::boxed_field(&owner, ft, self.p) {
+                        if self.record_layout.boxed(&owner, ft) {
                             format!("*({x}).l_{n}")
                         } else {
                             format!("({x}).l_{n}")
                         }
-                    } else if crate::state_native::boxed_field(&owner, ft, self.p) {
+                    } else if self.record_layout.boxed(&owner, ft) {
                         format!("(*({x}).l_{n}).clone()")
                     } else {
                         format!("({x}).l_{n}.clone()")
@@ -1589,12 +1590,16 @@ pub(crate) fn parameter_loans(p:&Program,f:&Function,physical:Option<&ink_core::
 #[cfg(test)]
 pub(crate) fn body_with_tasks_loans(p:&Program,f:&Function,physical:Option<&ink_core::physical::CheckedPhysicalPlan>,loans:&[bool])->LangResult<(String,Vec<(String,String)>)>{
     let tables=LiteralTables::default();
-    body_with_tables(p,f,physical,loans,physical.is_none().then_some(&tables),false)
+    body_with_tables(
+        p, f, physical, loans, physical.is_none().then_some(&tables), false,
+        &crate::inline_layout::Layout::for_module(p),
+    )
 }
 
 pub(crate) fn body_with_tables(
     p:&Program, f:&Function, physical:Option<&ink_core::physical::CheckedPhysicalPlan>,
     loans:&[bool], tables:Option<&LiteralTables<'_>>, literal:bool,
+    fields: &crate::inline_layout::Layout<'_>,
 )->LangResult<(String,Vec<(String,String)>)>{
     if loans.len()!=f.params.len(){return Err("function borrow arity".into());}
     let env = f
@@ -1603,6 +1608,7 @@ pub(crate) fn body_with_tables(
         .map(|(n, t)| (n.clone(), (format!("l_{n}"), t.clone())))
         .collect();
     let mut emitter = Emitter {
+        record_layout: fields,
         tables,
         p,
         physical,

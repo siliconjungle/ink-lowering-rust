@@ -65,7 +65,7 @@ fn value(
                     .iter()
                     .find(|(name, _)| name == f)
                     .ok_or("snapshot field")?;
-                let access = if crate::state_native::boxed_field(n, &ft.1, p) {
+                let access = if crate::inline_layout::boxed_field(n, &ft.1, p) {
                     format!("&*({v}).l_{f}")
                 } else {
                     format!("&({v}).l_{f}")
@@ -171,7 +171,7 @@ fn decoded(
       for (f, s) in fields {
           let t = &p.records[n].iter().find(|(name, _)| name == f).ok_or("snapshot field")?.1;
           let v = decoded(p, t, s, depth + 1, serial)?;
-          let value = if crate::state_native::boxed_field(n, t, p) { format!("Box::new({v})") } else { v };
+          let value = if crate::inline_layout::boxed_field(n, t, p) { format!("Box::new({v})") } else { v };
           write!(body, "l_{f}:{value},").unwrap();
       }
       crate::native_app::sharing::literal(n, body)

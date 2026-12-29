@@ -214,10 +214,9 @@ pub(crate) mod sharing {
     }
 }
 
-// Two iterative DFS passes keep cycles in one crate, in callee-first order.
-// The budgets control compilation granularity only. An indivisible recursive
-// component gets its own crate even if it exceeds the preferred batch size.
-fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+// Two iterative DFS passes group cycles without recursive graph traversal.
+// Emit callees before callers when the edges describe function calls.
+pub(crate) fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut reverse = vec![Vec::new(); edges.len()];
     for (i, es) in edges.iter().enumerate() {
         for &j in es {
@@ -290,6 +289,8 @@ fn assemble(p: &Program, mut output: Output, state: String) -> Project {
     let mut batch = Vec::new();
     let mut bytes = 0;
     let mut assigned = vec![0; edges.len()];
+    // The budgets control compilation granularity only. An indivisible recursive
+    // component gets its own crate even if it exceeds the preferred batch size.
     for group in components(&edges) {
         let n: usize = group.iter().map(|&i| output.methods[i].bodies.len()).sum();
         if !batch.is_empty() && (batch.len() + group.len() > 1100 || bytes + n > 3_400_000) {

@@ -150,7 +150,7 @@ pub(crate) fn input(p: &Program, projection: &Projection, t: &Type, place: &str,
             p.records[n]
                 .iter()
                 .map(|(f, t)| {
-                    if crate::state_native::boxed_field(n, t, p) {
+                    if crate::inline_layout::boxed_field(n, t, p) {
                         Ok(Value::Opaque)
                     } else {
                         input(p, projection, t, &format!("({place}).l_{f}"), depth + 1)

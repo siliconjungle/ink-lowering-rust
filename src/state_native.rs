@@ -35,26 +35,9 @@ pub(crate) fn ty(t: &Type) -> LangResult<String> {
         }
     })
 }
-// Box only record fields whose inline representation reaches the enclosing
-// record again. Ink types and JSON shapes remain unchanged.
-pub(crate) fn boxed_field(owner: &str, t: &Type, p: &Program) -> bool {
-    fn reaches(owner: &str, t: &Type, p: &Program, seen: &mut BTreeSet<String>) -> bool {
-        match t {
-            Type::Named(n) if n == owner => true,
-            Type::Named(n) if seen.insert(n.clone()) => p
-                .records
-                .get(n)
-                .is_some_and(|fs| fs.iter().any(|(_, t)| reaches(owner, t, p, seen))),
-            Type::Option(t) | Type::Vector(t, _) => reaches(owner, t, p, seen),
-            Type::Result(a, b) => reaches(owner, a, p, seen) || reaches(owner, b, p, seen),
-            _ => false, // Vec and BTreeMap already provide indirection.
-        }
-    }
-    reaches(owner, t, p, &mut BTreeSet::new())
-}
-fn field_ty(owner: &str, t: &Type, p: &Program) -> LangResult<String> {
+fn field_ty(owner: &str, t: &Type, fields: &crate::inline_layout::Layout<'_>) -> LangResult<String> {
     let tname = ty(t)?;
-    Ok(if boxed_field(owner, t, p) {
+    Ok(if fields.boxed(owner, t) {
         format!("Box<{tname}>")
     } else {
         tname
@@ -80,6 +63,7 @@ pub(crate) fn word_expression(name: &str, args: &[String]) -> String {
     }
 }
 struct Emitter<'a> {
+    record_layout: &'a crate::inline_layout::Layout<'a>,
     p: &'a Program,
     execution: &'a ink_core::action_ir::Execution,
     physical: Option<&'a ink_core::physical::CheckedPhysicalPlan>,
@@ -217,7 +201,7 @@ impl Emitter<'_> {
         for field in fields.into_iter().rev() {
             let Type::Named(owner) = value_type else { return None };
             let (_, field_type) = self.p.records.get(owner)?.iter().find(|(name, _)| name == field)?;
-            projections.push((field, boxed_field(owner, field_type, self.p)));
+            projections.push((field, self.record_layout.boxed(owner, field_type)));
             value_type = field_type;
         }
         Some(StoredArgument {
@@ -378,7 +362,7 @@ impl Emitter<'_> {
                     .1
                     .clone();
                 (
-                    if boxed_field(&n, &t, self.p) {
+                    if self.record_layout.boxed(&n, &t) {
                         format!("(*({b}).{}).clone()", ident(f))
                     } else {
                         format!("({b}).{}.clone()", ident(f))
@@ -394,7 +378,7 @@ impl Emitter<'_> {
                     fields.push(format!(
                         "{}:{}",
                         ident(f),
-                        if boxed_field(n, t, self.p) {
+                        if self.record_layout.boxed(n, t) {
                             format!("Box::new({s})")
                         } else {
                             s
@@ -1229,7 +1213,9 @@ fn emit_indexed(module: &ink_core::core::CheckedModule, layout: &crate::snapshot
     let _column_scope=crate::columns::scope(physical)?;
     let action_ir = ink_core::action_ir::CheckedActions::elaborate_with_frozen_roots(module)?;
     let execution = action_ir.execution()?;
+    let inline_layout = crate::inline_layout::Layout::for_module(p);
     let mut emitter = Emitter {
+        record_layout: &inline_layout,
         p,
         execution: &execution,
         physical,
@@ -1381,7 +1367,7 @@ impl Wire for {id} {{
         }
         let fields = fs
             .iter()
-            .map(|(f, t)| Ok(format!("pub {}:{}", ident(f), field_ty(n, t, p)?)))
+            .map(|(f, t)| Ok(format!("pub {}:{}", ident(f), field_ty(n, t, &inline_layout)?)))
             .collect::<LangResult<Vec<_>>>()?
             .join(",");
         let eq = if fs.iter().any(|(_, t)| floating(t, p, &mut BTreeSet::new())) {
@@ -1403,7 +1389,7 @@ impl Wire for {id} {{
                 out,
                 "{}:<{} as Wire>::from_json(obj.get({f:?}).ok_or({:?})?)?,",
                 ident(f),
-                field_ty(n, t, p)?,
+                field_ty(n, t, &inline_layout)?,
                 format!("missing {n}.{f}")
             )
             .unwrap();
@@ -1796,7 +1782,7 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
         let inline_hint=if physical.is_some_and(|plan|plan.inlines_function(&f.name)){"#[inline(always)]\n"}else{""};
         let table = tables.as_ref().and_then(|t| t.definitions().get(&index));
         let (mut body, tasks) = crate::pure_rust::body_with_tables(
-            p, f, physical, &vec![false; f.params.len()], tables.as_ref(), matches!(table, Some(Table::Literal))
+            p, f, physical, &vec![false; f.params.len()], tables.as_ref(), matches!(table, Some(Table::Literal)), &inline_layout
         )?;
         if let Some(table) = table {
             let (signature,private,public)=crate::literal_tables::method(f,index,table,&body)?;
@@ -1838,7 +1824,7 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
         let loans=crate::pure_rust::parameter_loans(p,f,physical);
         if loans.iter().any(|b|*b){
             let (body,tasks)=crate::pure_rust::body_with_tables(
-                p, f, physical, &loans, tables.as_ref(), false
+                p, f, physical, &loans, tables.as_ref(), false, &inline_layout
             )?;
             parallel_tasks.extend(tasks);
             let params=f.params.iter().zip(&loans).map(|((n,t),loan)|Ok(format!("{}:{}{}",ident(n),if *loan{"&"}else{""},ty(t)?))).collect::<LangResult<Vec<_>>>()?.join(",");
@@ -1923,7 +1909,7 @@ fn rollback_to(&mut self,mark:usize){for undo in self.undo.drain(mark..).rev(){m
     out.push_str("\n}\npub use value_wire::Limits as ValueWireLimits;\n");
     out.push_str(ink_native_support::BINARY_VALUES_RUST_SOURCE);
     out.push_str(ink_native_support::DIRECT_VALUES_RUST_SOURCE);
-    out.push_str(&emit_binary_values(p, &wire_contract, &named)?);
+    out.push_str(&emit_binary_values(p, &inline_layout, &wire_contract, &named)?);
     Ok(Emission { storage, body: out, abi_contract, wire_contract: wire_contract.to_string() })
 }
 
@@ -1962,6 +1948,7 @@ impl Declared {
 /// Type-directed codec emission; representation strategy still comes from plans.
 fn emit_binary_values(
     p: &Program,
+    inline_layout: &crate::inline_layout::Layout<'_>,
     contract: &serde_json::Value,
     named: &BTreeMap<String, serde_json::Value>,
 ) -> LangResult<String> {
@@ -1977,7 +1964,7 @@ fn emit_binary_values(
         if ink_abi::value_wire::Schema::check_shape(root, named).is_err() { continue; }
         let id = ident(n);
         writeln!(out, "impl BinaryValue for {id}{{fn from_binary(v:value_wire::Validated<'_>)->Result<Self,String>{{v.require_kind(\"record\")?;v.require_name({n:?})?;let mut fields=v.fields()?;Ok(Self{{").unwrap();
-        for (f,t) in fs { writeln!(out,"{}:<{} as BinaryValue>::from_binary(fields.next().ok_or(\"wire record field\")??)?,",ident(f),field_ty(n,t,p)?).unwrap(); }
+        for (f,t) in fs { writeln!(out,"{}:<{} as BinaryValue>::from_binary(fields.next().ok_or(\"wire record field\")??)?,",ident(f),field_ty(n, t, inline_layout)?).unwrap(); }
         out.push_str("})}fn write_binary(&self,w:&mut value_wire::Encoder)->Result<(),String>{w.frame(|w|{");
         for (f,_) in fs { writeln!(out,"self.{}.write_binary(w)?;",ident(f)).unwrap(); }
         out.push_str("Ok(())})}}\n");
