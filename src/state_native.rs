@@ -1249,7 +1249,38 @@ fn emit_indexed(module: &ink_core::core::CheckedModule, layout: &crate::snapshot
         None
     } else {
         let declared = Declared::new(p)?;
+        // Both the adjacent contract (include_str!) and the inline form
+        // must fit a single rustc source file. Typed applications skip it.
+        const MAX_FILE_SIZE: usize = (u32::MAX - 1) as usize;
+        let types = p.functions.iter().flat_map(|f| {
+            f.params
+                .iter()
+                .map(|(_, ty)| ty)
+                .chain(std::iter::once(&f.result))
+        });
+        let actions = p.actions.iter().flat_map(|a| {
+            a.params
+                .iter()
+                .map(|(_, ty)| ty)
+                .chain(std::iter::once(&a.result))
+        });
+        let bounds = ink_abi::descriptor_size::estimate(
+            types.chain(actions),
+            &declared.records,
+            &declared.enums,
+            &declared.ids,
+        )?;
+        let size = bounds.signatures;
+        if size > MAX_FILE_SIZE {
+            return Err(format!(
+                "full Rust export needs at least {size} bytes for type descriptions alone, exceeding rustc's {MAX_FILE_SIZE} file limit. Use a typed application or split the exported interface"
+            ));
+        }
+        // These records never qualify for a BinaryValue implementation.
+        // Acyclic types cannot be recursive back-edge targets. Exported
+        // signatures are still described in full below.
         let named = p.records.keys()
+            .filter(|name| !bounds.exceeds_wire_budget(name))
             .map(|name| Ok((name.clone(), declared.describe(&Type::Named(name.clone()))?)))
             .collect::<LangResult<BTreeMap<_,_>>>()?;
         let functions = p.functions.iter()
@@ -1928,28 +1959,6 @@ impl Declared {
         ink_abi::describe(t, &self.records, &self.enums, &self.ids)
     }
 }
-/// The named descriptions `root` can reach through references. A wire schema
-/// keeps exactly the references its check visits along these edges, so this
-/// closure stands in for the whole table with the same result or error.
-fn referenced(root: &serde_json::Value, named: &BTreeMap<String, serde_json::Value>) -> BTreeMap<String, serde_json::Value> {
-    fn visit<'a>(t: &'a serde_json::Value, named: &'a BTreeMap<String, serde_json::Value>, found: &mut BTreeSet<&'a str>) {
-        let Some(object) = t.as_object() else { return };
-        if object.get("kind").and_then(|k| k.as_str()) == Some("ref") {
-            if let Some((name, target)) = object.get("name").and_then(|n| n.as_str()).and_then(|n| named.get_key_value(n)) {
-                if found.insert(name) { visit(target, named, found); }
-            }
-        }
-        for key in ["element", "ok", "error"] {
-            if let Some(inner) = object.get(key) { visit(inner, named, found); }
-        }
-        for field in object.get("fields").and_then(|f| f.as_array()).into_iter().flatten() {
-            if let Some(inner) = field.get("type") { visit(inner, named, found); }
-        }
-    }
-    let mut found = BTreeSet::new();
-    visit(root, named, &mut found);
-    found.into_iter().map(|name| (name.to_owned(), named[name].clone())).collect()
-}
 /// Type-directed codec emission; representation strategy still comes from plans.
 fn emit_binary_values(
     p: &Program,
@@ -1962,11 +1971,10 @@ fn emit_binary_values(
         writeln!(out, "impl BinaryValue for {id}{{fn from_binary(v:value_wire::Validated<'_>)->Result<Self,String>{{v.require_kind(\"id\")?;v.require_name({n:?})?;Ok(Self(u128::from_str_radix(v.text()?,16).map_err(|_|\"wire ID\")?))}}fn write_binary(&self,w:&mut value_wire::Encoder)->Result<(),String>{{w.frame(|w|w.bytes(format!(\"{{:032x}}\",self.0).as_bytes()))}}}}").unwrap();
     }
     for (n,fs) in &p.records {
-        // `named[n]` is this record's description. The schema check follows
-        // references only, so the records it can reach decide the outcome.
-        let root = named[n].clone();
-        let reachable = referenced(&root, named);
-        if ink_abi::value_wire::Schema::new(root, reachable).is_err() { continue; }
+        // This is only an eligibility query. Keep the complete validation
+        // but avoid copying and hashing a schema whose identity is unused.
+        let Some(root) = named.get(n) else { continue; };
+        if ink_abi::value_wire::Schema::check_shape(root, named).is_err() { continue; }
         let id = ident(n);
         writeln!(out, "impl BinaryValue for {id}{{fn from_binary(v:value_wire::Validated<'_>)->Result<Self,String>{{v.require_kind(\"record\")?;v.require_name({n:?})?;let mut fields=v.fields()?;Ok(Self{{").unwrap();
         for (f,t) in fs { writeln!(out,"{}:<{} as BinaryValue>::from_binary(fields.next().ok_or(\"wire record field\")??)?,",ident(f),field_ty(n,t,p)?).unwrap(); }
